@@ -60,6 +60,9 @@
 
 mod client;
 mod error;
+#[cfg(feature = "laravel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "laravel")))]
+pub mod laravel;
 mod model;
 mod query;
 mod types;

@@ -18,12 +18,16 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
+# Integration with Laravel Rust: a config section and a service provider that
+# registers the client as a singleton.
+laravel = ["dep:laravel-rust"]
 # Bundle the IANA time zone database in the binary instead of reading the
 # system's copy, for minimal containers that ship without /usr/share/zoneinfo.
 bundled-tzdb = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
 jiff = "1"
+laravel-rust = { version = "0.1.2", default-features = false, optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,3 +36,7 @@ thiserror = "2"
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"
+
+[[test]]
+name = "laravel"
+required-features = ["laravel"]
