@@ -429,6 +429,15 @@ mod tests {
     }
 
     #[test]
+    fn whole_number_prices_decode() {
+        // The live API sends round prices as integers, such as `"price": 1`.
+        let price: Price =
+            serde_json::from_str(r#"{"readingDate": "2026-11-30T23:00:00Z", "price": 1}"#).unwrap();
+
+        assert_eq!(price.price, 1.0);
+    }
+
+    #[test]
     fn timestamps_without_an_offset_are_utc() {
         let price: Price =
             serde_json::from_str(r#"{"readingDate": "2023-05-01T08:00:00", "price": 0.1}"#)
