@@ -1,0 +1,7 @@
+{
+  "Prices": [
+    { "readingDate": "2023-05-01T00:00:00", "price": 0.1 },
+    { "readingDate": "2023-05-01T01:00:00", "price": 0.2 }
+  ],
+  "average": 0.15
+}
