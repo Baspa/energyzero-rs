@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0-alpha.1] - 2026-12-01
+
+First pre-release: a Rust port of the PHP package
+[baspa/energyzero-php-api](https://github.com/Baspa/energyzero-php-api).
+
+### Added
+
+- Async `EnergyZero` client on `reqwest` with rustls, configured through `EnergyZeroBuilder`
+  (base URL, timeout, `User-Agent`, custom `reqwest::Client`, time zone, and the default
+  interval, energy type and VAT setting).
+- `PriceQuery` for whole days (`today`, `tomorrow`, `day`, `new`), converted from
+  `Europe/Amsterdam` to the UTC range the API expects, with per-query interval, energy type and
+  VAT overrides.
+- `Interval` and `EnergyType` enums with the API's numeric codes, parsing from names and codes.
+- Typed `EnergyPrices` and `Price` responses that serialize back to the API's JSON format.
+- Helpers on the client and on `EnergyPrices`: current price, prices for given local hours,
+  average, lowest, highest, prices above or below a threshold, peak and valley prices.
+- `request` for raw `GET` requests to any endpoint.
+- `Error` enum separating transport failures, HTTP statuses, decode errors, empty periods and
+  invalid input.
+- Optional `laravel` feature with `EnergyZeroConfig` and `EnergyZeroServiceProvider` for
+  Laravel Rust.
+- Optional `bundled-tzdb` feature for systems without a time zone database.
+
+[Unreleased]: https://github.com/Baspa/energyzero-rs/compare/v0.1.0-alpha.1...HEAD
+[0.1.0-alpha.1]: https://github.com/Baspa/energyzero-rs/releases/tag/v0.1.0-alpha.1
