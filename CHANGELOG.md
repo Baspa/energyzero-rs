@@ -24,6 +24,8 @@ First pre-release: a Rust port of the PHP package
 - Typed `EnergyPrices` and `Price` responses that serialize back to the API's JSON format.
 - Helpers on the client and on `EnergyPrices`: current price, prices for given local hours,
   average, lowest, highest, prices above or below a threshold, peak and valley prices.
+- `EnergyPrices::price_at` and `current`: a quarter-hour or hourly price covers only its own
+  slot, so moments in gaps, after the last published slot, or after `tillDate` have no price.
 - `request` for raw `GET` requests to any endpoint.
 - `Error` enum separating transport failures, HTTP statuses, decode errors, empty periods and
   invalid input.

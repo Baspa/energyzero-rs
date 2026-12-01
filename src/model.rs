@@ -249,37 +249,35 @@ impl EnergyPrices {
             .collect()
     }
 
-    /// The price that applies at `instant`.
+    /// The price that applies at `instant`, or `None` when no price in the series covers it.
     ///
-    /// That's the latest price that started at or before `instant`. For the last price in the
-    /// series, `instant` must also fall within the period: before [`till`](Self::till) when the
-    /// API reported it, or else within one quarter or hour for those intervals.
+    /// A price applies from its [`reading_date`](Price::reading_date). In quarter-hour and
+    /// hourly series, it covers exactly that slot (15 minutes or one hour), so an instant in a
+    /// gap between slots or after the last slot has no price. That's the case for tomorrow's
+    /// hours before the API publishes them, even when the requested period includes tomorrow.
+    /// For other intervals, or when the interval is unknown, a price lasts until the next one
+    /// starts. An instant after [`till`](Self::till) never has a price.
     #[must_use]
     pub fn price_at(&self, instant: Timestamp) -> Option<Price> {
+        if self.till.is_some_and(|till| instant > till) {
+            return None;
+        }
+
         let price = self
             .iter()
             .filter(|price| price.reading_date <= instant)
             .max_by_key(|price| price.reading_date)
             .copied()?;
 
-        // Any later price starts after `instant`, so it ends this price's period.
-        let is_last = self
-            .iter()
-            .all(|other| other.reading_date <= price.reading_date);
-        if !is_last {
-            return Some(price);
+        if let Some(length) = self.interval.and_then(Interval::fixed_duration) {
+            return match price.reading_date.checked_add(length) {
+                Ok(end) if instant >= end => None,
+                _ => Some(price),
+            };
         }
 
-        let covered = match (self.till, self.interval.and_then(Interval::fixed_duration)) {
-            (Some(till), _) => instant <= till,
-            (None, Some(length)) => match price.reading_date.checked_add(length) {
-                Ok(end) => instant < end,
-                Err(_) => true,
-            },
-            (None, None) => true,
-        };
-
-        covered.then_some(price)
+        // Any later price starts after `instant`, so this price is the latest one that started.
+        Some(price)
     }
 
     /// The price that applies right now, as [`price_at`](Self::price_at) finds it.
@@ -688,6 +686,69 @@ mod tests {
             prices.price_at(ts("2024-01-15T11:59:00Z")).unwrap().price,
             0.2
         );
+    }
+
+    #[test]
+    fn price_at_does_not_stretch_the_last_slot_over_unpublished_hours() {
+        // A today+tomorrow query before tomorrow is published: today's 24 hours, with the
+        // period (`till`) running to the end of tomorrow.
+        let start = ts("2024-01-14T23:00:00Z");
+        let mut prices = EnergyPrices::new(
+            (0..24)
+                .map(|hour| Price::new(start + jiff::SignedDuration::from_hours(hour), 0.1))
+                .collect(),
+        );
+        prices.interval = Some(Interval::Hour);
+        prices.till = Some(ts("2024-01-16T22:59:59.999Z"));
+
+        // 23:30 in Amsterdam today is covered by today's last slot...
+        assert!(prices.price_at(ts("2024-01-15T22:30:00Z")).is_some());
+        // ...but 10:00 tomorrow isn't, and neither is midnight.
+        assert_eq!(prices.price_at(ts("2024-01-16T09:00:00Z")), None);
+        assert_eq!(prices.price_at(ts("2024-01-15T23:00:00Z")), None);
+    }
+
+    #[test]
+    fn price_at_returns_none_in_gaps() {
+        let mut prices = series(&[("2024-01-15T10:00:00Z", 0.1), ("2024-01-15T12:00:00Z", 0.3)]);
+        prices.interval = Some(Interval::Hour);
+
+        assert_eq!(
+            prices.price_at(ts("2024-01-15T10:59:59Z")).unwrap().price,
+            0.1
+        );
+        assert_eq!(prices.price_at(ts("2024-01-15T11:30:00Z")), None);
+        assert_eq!(
+            prices.price_at(ts("2024-01-15T12:00:00Z")).unwrap().price,
+            0.3
+        );
+    }
+
+    #[test]
+    fn price_at_caps_a_slot_at_the_till_date() {
+        let mut prices = series(&[("2024-01-15T10:15:00Z", 0.2)]);
+        prices.interval = Some(Interval::Quarter);
+        prices.till = Some(ts("2024-01-15T10:20:00Z"));
+
+        assert!(prices.price_at(ts("2024-01-15T10:20:00Z")).is_some());
+        assert_eq!(prices.price_at(ts("2024-01-15T10:25:00Z")), None);
+    }
+
+    #[test]
+    fn price_at_lets_calendar_intervals_last_until_the_next_price() {
+        let mut prices = series(&[("2024-01-14T23:00:00Z", 0.2), ("2024-01-15T23:00:00Z", 0.3)]);
+        prices.interval = Some(Interval::Day);
+        prices.till = Some(ts("2024-01-16T22:59:59.999Z"));
+
+        assert_eq!(
+            prices.price_at(ts("2024-01-15T20:00:00Z")).unwrap().price,
+            0.2
+        );
+        assert_eq!(
+            prices.price_at(ts("2024-01-16T20:00:00Z")).unwrap().price,
+            0.3
+        );
+        assert_eq!(prices.price_at(ts("2024-01-16T23:00:00Z")), None);
     }
 
     #[test]

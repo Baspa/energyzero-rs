@@ -150,6 +150,10 @@ let at_noon = prices.price_at("2024-01-15T11:00:00Z".parse::<Timestamp>()?);
 let mornings = prices.at_hours(&[7, 8, 9], client.time_zone());
 ```
 
+`current()` and `price_at()` return `None` for a moment no published price covers. A quarter-hour
+or hourly price covers only its own slot, so asking for 10:00 tomorrow before tomorrow's prices
+are published returns `None` rather than today's last price.
+
 `EnergyPrices` serializes back to the API's own JSON format, so you can cache a response and read
 it again later.
 
