@@ -1,0 +1,620 @@
+//! The async HTTP client and its builder.
+
+use std::time::Duration;
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use reqwest::Url;
+use reqwest::header::ACCEPT;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::error::{Error, Result};
+use crate::model::{EnergyPrices, Price};
+use crate::query::{Defaults, PriceQuery};
+use crate::types::{EnergyType, Interval};
+
+/// The API's base URL.
+pub const DEFAULT_BASE_URL: &str = "https://api.energyzero.nl/v1/";
+
+/// How long a request may take before it fails, unless configured otherwise.
+///
+/// The API sometimes takes tens of seconds to answer, so the default is generous.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The time zone in which a [`PriceQuery`]'s days and the hours of
+/// [`EnergyZero::prices_for_hours`] are interpreted, unless configured otherwise.
+pub const DEFAULT_TIME_ZONE: &str = "Europe/Amsterdam";
+
+/// The `User-Agent` the client sends, unless configured otherwise.
+pub const DEFAULT_USER_AGENT: &str = concat!(
+    "energyzero-rs/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/Baspa/energyzero-rs)"
+);
+
+/// The `Accept` header the original PHP client sends.
+const ACCEPT_VALUE: &str = "application/json, text/plain";
+
+/// An async client for EnergyZero's dynamic energy prices.
+///
+/// The client is cheap to clone: clones share one connection pool. Its defaults (hourly
+/// electricity prices including VAT, in `Europe/Amsterdam`) are set with
+/// [`EnergyZero::builder`], and each [`PriceQuery`] may override them.
+///
+/// ```no_run
+/// use energyzero::{EnergyZero, PriceQuery};
+///
+/// # async fn run() -> energyzero::Result<()> {
+/// let client = EnergyZero::new()?;
+///
+/// let prices = client.energy_prices(PriceQuery::today()).await?;
+/// let cheapest = prices.lowest().expect("the API returned prices");
+///
+/// println!("Cheapest at {}: €{:.2}/kWh", cheapest.reading_date, cheapest.price);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct EnergyZero {
+    http: reqwest::Client,
+    base_url: Url,
+    timeout: Option<Duration>,
+    time_zone: TimeZone,
+    defaults: Defaults,
+}
+
+impl EnergyZero {
+    /// Creates a client with the default settings.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the HTTP client can't be initialised, or when the time zone database doesn't
+    /// contain `Europe/Amsterdam` (enable the `bundled-tzdb` feature on systems without one).
+    pub fn new() -> Result<Self> {
+        Self::builder().build()
+    }
+
+    /// Starts configuring a client.
+    pub fn builder() -> EnergyZeroBuilder {
+        EnergyZeroBuilder::new()
+    }
+
+    /// The base URL that endpoints are resolved against. It always ends with a `/`.
+    #[must_use]
+    pub const fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    /// The timeout applied to each request, or `None` when the client defers to the timeout of a
+    /// custom [`reqwest::Client`].
+    #[must_use]
+    pub const fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// The time zone in which query days and hours are interpreted.
+    #[must_use]
+    pub const fn time_zone(&self) -> &TimeZone {
+        &self.time_zone
+    }
+
+    /// The interval used when a query doesn't set one.
+    #[must_use]
+    pub const fn default_interval(&self) -> Interval {
+        self.defaults.interval
+    }
+
+    /// The energy type used when a query doesn't set one.
+    #[must_use]
+    pub const fn default_energy_type(&self) -> EnergyType {
+        self.defaults.energy_type
+    }
+
+    /// Whether prices include VAT when a query doesn't say.
+    #[must_use]
+    pub const fn default_vat(&self) -> bool {
+        self.defaults.vat
+    }
+
+    /// Sends a `GET` request to an endpoint relative to the base URL and decodes its JSON.
+    ///
+    /// This is the escape hatch for endpoints or parameters the typed methods don't cover.
+    /// `query` is anything [`reqwest::RequestBuilder::query`] accepts, such as a slice of
+    /// pairs or a struct deriving `Serialize`. Decode into [`serde_json::Value`] to inspect an
+    /// unknown response.
+    ///
+    /// ```no_run
+    /// # async fn run(client: energyzero::EnergyZero) -> energyzero::Result<()> {
+    /// let raw: serde_json::Value = client
+    ///     .request("energyprices", &[
+    ///         ("fromDate", "2024-01-14T23:00:00.000Z"),
+    ///         ("tillDate", "2024-01-15T22:59:59.999Z"),
+    ///         ("interval", "4"),
+    ///         ("usageType", "1"),
+    ///         ("inclBtw", "true"),
+    ///     ])
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::Http`] when the request fails or times out, [`Error::Status`] when the
+    /// API responds with an unsuccessful status, [`Error::Decode`] when the body isn't the
+    /// expected JSON, and [`Error::InvalidUrl`] when `path` can't be joined to the base URL.
+    pub async fn request<T, Q>(&self, path: &str, query: &Q) -> Result<T>
+    where
+        T: DeserializeOwned,
+        Q: Serialize + ?Sized,
+    {
+        let path = path.trim_start_matches('/');
+        let url = self
+            .base_url
+            .join(path)
+            .map_err(|error| Error::InvalidUrl {
+                url: path.to_owned(),
+                reason: error.to_string(),
+            })?;
+
+        let mut request = self.http.get(url).query(query).header(ACCEPT, ACCEPT_VALUE);
+        if let Some(timeout) = self.timeout {
+            request = request.timeout(timeout);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        let body = response.bytes().await?;
+
+        if !status.is_success() {
+            return Err(Error::Status {
+                status,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+
+        serde_json::from_slice(&body).map_err(|source| Error::Decode {
+            source,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        })
+    }
+
+    /// Fetches the prices a query asks for.
+    ///
+    /// ```no_run
+    /// use energyzero::jiff::civil::date;
+    /// use energyzero::{EnergyZero, Interval, PriceQuery};
+    ///
+    /// # async fn run() -> energyzero::Result<()> {
+    /// let client = EnergyZero::new()?;
+    /// let query = PriceQuery::day(date(2024, 1, 15)).interval(Interval::Quarter);
+    ///
+    /// for price in &client.energy_prices(query).await? {
+    ///     println!("{}: €{:.4}", price.reading_date, price.price);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::NoPrices`] when the API returns no prices for the period, with
+    /// [`Error::InvalidDateRange`] when the query's start date is after its end date, and with
+    /// the errors of [`request`](Self::request).
+    #[doc(alias = "energyPrices")]
+    pub async fn energy_prices(&self, query: PriceQuery) -> Result<EnergyPrices> {
+        self.fetch(query, Timestamp::now()).await
+    }
+
+    /// Fetches gas prices: [`energy_prices`](Self::energy_prices) with the energy type set to
+    /// [`EnergyType::Gas`].
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "gasPrices")]
+    pub async fn gas_prices(&self, query: PriceQuery) -> Result<EnergyPrices> {
+        self.energy_prices(query.energy_type(EnergyType::Gas)).await
+    }
+
+    /// Fetches a query's prices and returns the one that applies right now.
+    ///
+    /// Pass [`PriceQuery::today()`], optionally with overrides such as
+    /// `PriceQuery::today().energy_type(EnergyType::Gas)`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::PriceNotFound`] when no returned price covers the current moment, and
+    /// like [`energy_prices`](Self::energy_prices) otherwise.
+    #[doc(alias = "getCurrentPrice")]
+    pub async fn current_price(&self, query: PriceQuery) -> Result<Price> {
+        let now = Timestamp::now();
+        let prices = self.fetch(query, now).await?;
+
+        prices.price_at(now).ok_or(Error::PriceNotFound { at: now })
+    }
+
+    /// Fetches a query's prices and keeps those starting on one of `hours` (0 to 23), in the
+    /// client's time zone.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "getPricesForHours")]
+    pub async fn prices_for_hours(&self, query: PriceQuery, hours: &[i8]) -> Result<Vec<Price>> {
+        let prices = self.energy_prices(query).await?;
+
+        Ok(prices.at_hours(hours, &self.time_zone))
+    }
+
+    /// Fetches a query's prices and returns their average, as the API reports it (or the mean of
+    /// the prices when the API leaves it out).
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "getAveragePriceForPeriod")]
+    pub async fn average_price(&self, query: PriceQuery) -> Result<f64> {
+        let prices = self.energy_prices(query).await?;
+
+        prices
+            .average
+            .or_else(|| prices.mean())
+            .ok_or(Error::NoPrices)
+    }
+
+    /// Fetches a query's prices and returns the lowest.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "getLowestPriceForPeriod")]
+    pub async fn lowest_price(&self, query: PriceQuery) -> Result<Price> {
+        self.energy_prices(query)
+            .await?
+            .lowest()
+            .ok_or(Error::NoPrices)
+    }
+
+    /// Fetches a query's prices and returns the highest.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "getHighestPriceForPeriod")]
+    pub async fn highest_price(&self, query: PriceQuery) -> Result<Price> {
+        self.energy_prices(query)
+            .await?
+            .highest()
+            .ok_or(Error::NoPrices)
+    }
+
+    /// Fetches a query's prices and keeps those strictly above `threshold`.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "getPricesAboveThreshold")]
+    pub async fn prices_above(&self, query: PriceQuery, threshold: f64) -> Result<Vec<Price>> {
+        Ok(self.energy_prices(query).await?.above(threshold))
+    }
+
+    /// Fetches a query's prices and keeps those strictly below `threshold`.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "getPricesBelowThreshold")]
+    pub async fn prices_below(&self, query: PriceQuery, threshold: f64) -> Result<Vec<Price>> {
+        Ok(self.energy_prices(query).await?.below(threshold))
+    }
+
+    /// Fetches a query's prices and returns the `count` most expensive, most expensive first.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "getPeakHours")]
+    pub async fn peak_prices(&self, query: PriceQuery, count: usize) -> Result<Vec<Price>> {
+        Ok(self.energy_prices(query).await?.peak(count))
+    }
+
+    /// Fetches a query's prices and returns the `count` cheapest, cheapest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`energy_prices`](Self::energy_prices).
+    #[doc(alias = "getValleyHours")]
+    #[doc(alias = "cheapest_hours")]
+    pub async fn valley_prices(&self, query: PriceQuery, count: usize) -> Result<Vec<Price>> {
+        Ok(self.energy_prices(query).await?.valley(count))
+    }
+
+    async fn fetch(&self, query: PriceQuery, now: Timestamp) -> Result<EnergyPrices> {
+        let query = query.resolve(now, &self.time_zone, self.defaults)?;
+        let prices: EnergyPrices = self.request("energyprices", &query.params()).await?;
+
+        if prices.is_empty() {
+            return Err(Error::NoPrices);
+        }
+
+        Ok(prices)
+    }
+}
+
+/// Configures and builds an [`EnergyZero`] client.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use energyzero::{EnergyType, EnergyZero, Interval};
+///
+/// let client = EnergyZero::builder()
+///     .default_interval(Interval::Quarter)
+///     .default_energy_type(EnergyType::Electricity)
+///     .default_vat(false)
+///     .timeout(Duration::from_secs(10))
+///     .build()?;
+///
+/// assert_eq!(client.default_interval(), Interval::Quarter);
+/// # Ok::<(), energyzero::Error>(())
+/// ```
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct EnergyZeroBuilder {
+    base_url: String,
+    timeout: Option<Duration>,
+    user_agent: Option<String>,
+    http: Option<reqwest::Client>,
+    time_zone: Option<TimeZone>,
+    defaults: Defaults,
+}
+
+impl Default for EnergyZeroBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EnergyZeroBuilder {
+    /// Starts from the default settings.
+    pub fn new() -> Self {
+        Self {
+            base_url: DEFAULT_BASE_URL.to_owned(),
+            timeout: None,
+            user_agent: None,
+            http: None,
+            time_zone: None,
+            defaults: Defaults::default(),
+        }
+    }
+
+    /// Sends requests to another base URL, such as a mock server in tests.
+    ///
+    /// A missing trailing `/` is added, so `http://localhost:8080/v1` and
+    /// `http://localhost:8080/v1/` behave the same.
+    pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Fails each request that takes longer than `timeout` (the default is
+    /// [`DEFAULT_TIMEOUT`]).
+    ///
+    /// The timeout applies to every request, even with a custom
+    /// [`http_client`](Self::http_client).
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Sends this `User-Agent` instead of [`DEFAULT_USER_AGENT`].
+    ///
+    /// It's ignored with a custom [`http_client`](Self::http_client): set it on that client.
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    /// Sends requests with this [`reqwest::Client`], for example to share a connection pool or
+    /// configure a proxy.
+    ///
+    /// Without an explicit [`timeout`](Self::timeout), the client's own timeout settings apply.
+    pub fn http_client(mut self, client: reqwest::Client) -> Self {
+        self.http = Some(client);
+        self
+    }
+
+    /// Interprets query days and hours in this time zone instead of `Europe/Amsterdam`.
+    pub fn time_zone(mut self, time_zone: TimeZone) -> Self {
+        self.time_zone = Some(time_zone);
+        self
+    }
+
+    /// Fetches prices at this interval when a query doesn't set one (the default is
+    /// [`Interval::Hour`]).
+    #[doc(alias = "setDefaultInterval")]
+    pub const fn default_interval(mut self, interval: Interval) -> Self {
+        self.defaults.interval = interval;
+        self
+    }
+
+    /// Fetches prices for this energy type when a query doesn't set one (the default is
+    /// [`EnergyType::Electricity`]).
+    #[doc(alias = "setDefaultEnergyType")]
+    pub const fn default_energy_type(mut self, energy_type: EnergyType) -> Self {
+        self.defaults.energy_type = energy_type;
+        self
+    }
+
+    /// Includes VAT in the prices when a query doesn't say (the default is `true`).
+    pub const fn default_vat(mut self, include: bool) -> Self {
+        self.defaults.vat = include;
+        self
+    }
+
+    /// Builds the client.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::InvalidUrl`] when the base URL isn't an absolute `http` or `https`
+    /// URL, with [`Error::Time`] when no time zone was set and the time zone database lacks
+    /// `Europe/Amsterdam`, and with [`Error::Http`] when the HTTP client can't be initialised.
+    pub fn build(self) -> Result<EnergyZero> {
+        let base_url = parse_base_url(&self.base_url)?;
+
+        let time_zone = match self.time_zone {
+            Some(time_zone) => time_zone,
+            None => TimeZone::get(DEFAULT_TIME_ZONE)?,
+        };
+
+        let (http, timeout) = match self.http {
+            Some(http) => (http, self.timeout),
+            None => {
+                let http = reqwest::Client::builder()
+                    .user_agent(self.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT))
+                    .build()?;
+
+                (http, Some(self.timeout.unwrap_or(DEFAULT_TIMEOUT)))
+            }
+        };
+
+        Ok(EnergyZero {
+            http,
+            base_url,
+            timeout,
+            time_zone,
+            defaults: self.defaults,
+        })
+    }
+}
+
+fn parse_base_url(raw: &str) -> Result<Url> {
+    let invalid = |reason: String| Error::InvalidUrl {
+        url: raw.to_owned(),
+        reason,
+    };
+
+    let mut url = Url::parse(raw).map_err(|error| invalid(error.to_string()))?;
+    if url.cannot_be_a_base() || !matches!(url.scheme(), "http" | "https") {
+        return Err(invalid("expected an absolute http or https URL".to_owned()));
+    }
+
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_the_php_client() {
+        let client = EnergyZero::new().unwrap();
+
+        assert_eq!(client.base_url().as_str(), "https://api.energyzero.nl/v1/");
+        assert_eq!(client.default_interval(), Interval::Hour);
+        assert_eq!(client.default_energy_type(), EnergyType::Electricity);
+        assert!(client.default_vat());
+        assert_eq!(client.time_zone().iana_name(), Some("Europe/Amsterdam"));
+        assert_eq!(client.timeout(), Some(DEFAULT_TIMEOUT));
+    }
+
+    #[test]
+    fn the_builder_sets_the_defaults() {
+        let client = EnergyZero::builder()
+            .default_interval(Interval::Quarter)
+            .default_energy_type(EnergyType::Gas)
+            .default_vat(false)
+            .time_zone(TimeZone::UTC)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        assert_eq!(client.default_interval(), Interval::Quarter);
+        assert_eq!(client.default_energy_type(), EnergyType::Gas);
+        assert!(!client.default_vat());
+        assert_eq!(client.time_zone(), &TimeZone::UTC);
+        assert_eq!(client.timeout(), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_trailing_slash_is_added_to_the_base_url() {
+        let client = EnergyZero::builder()
+            .base_url("http://localhost:8080/v1")
+            .build()
+            .unwrap();
+
+        assert_eq!(client.base_url().as_str(), "http://localhost:8080/v1/");
+        assert_eq!(
+            client.base_url().join("energyprices").unwrap().as_str(),
+            "http://localhost:8080/v1/energyprices"
+        );
+    }
+
+    #[test]
+    fn invalid_base_urls_are_rejected() {
+        for url in [
+            "not a url",
+            "/v1/",
+            "mailto:prices@example.com",
+            "ftp://example.com/",
+        ] {
+            let error = EnergyZero::builder().base_url(url).build().unwrap_err();
+
+            assert!(
+                matches!(&error, Error::InvalidUrl { url: given, .. } if given == url),
+                "{url}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_http_client_keeps_its_own_timeout() {
+        let client = EnergyZero::builder()
+            .http_client(reqwest::Client::new())
+            .build()
+            .unwrap();
+        assert_eq!(client.timeout(), None);
+
+        let client = EnergyZero::builder()
+            .http_client(reqwest::Client::new())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        assert_eq!(client.timeout(), Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn the_user_agent_names_the_crate() {
+        assert!(
+            DEFAULT_USER_AGENT.starts_with(concat!("energyzero-rs/", env!("CARGO_PKG_VERSION")))
+        );
+    }
+
+    #[test]
+    fn futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+
+        let client = EnergyZero::new().unwrap();
+        let query = PriceQuery::today();
+
+        assert_send(&client.energy_prices(query));
+        assert_send(&client.current_price(query));
+        assert_send(&client.request::<serde_json::Value, _>("energyprices", &[("a", "b")]));
+    }
+
+    #[test]
+    fn the_client_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+
+        assert_send_sync::<EnergyZero>();
+        assert_send_sync::<EnergyZeroBuilder>();
+        assert_send_sync::<Error>();
+    }
+}
