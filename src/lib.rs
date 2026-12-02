@@ -60,6 +60,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod client;
+mod clock;
 mod error;
 #[cfg(feature = "laravel")]
 #[cfg_attr(docsrs, doc(cfg(feature = "laravel")))]
@@ -75,6 +76,7 @@ pub use crate::client::{
     DEFAULT_BASE_URL, DEFAULT_TIME_ZONE, DEFAULT_TIMEOUT, DEFAULT_USER_AGENT, EnergyZero,
     EnergyZeroBuilder,
 };
+pub use crate::clock::{Clock, SystemClock};
 pub use crate::error::{Error, Result};
 pub use crate::model::{EnergyPrices, Price};
 pub use crate::query::PriceQuery;

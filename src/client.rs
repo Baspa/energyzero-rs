@@ -1,5 +1,7 @@
 //! The async HTTP client and its builder.
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -9,6 +11,7 @@ use reqwest::header::ACCEPT;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::clock::{Clock, SystemClock};
 use crate::error::{Error, Result};
 use crate::model::{EnergyPrices, Price};
 use crate::query::{Defaults, PriceQuery, ResolvedQuery};
@@ -55,15 +58,25 @@ const ACCEPT_VALUE: &str = "application/json, text/plain";
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EnergyZero {
     http: reqwest::Client,
     base_url: Url,
     timeout: Option<Duration>,
     time_zone: TimeZone,
     defaults: Defaults,
-    /// Reads the current time; tests replace it to control the clock.
-    now: fn() -> Timestamp,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for EnergyZero {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnergyZero")
+            .field("base_url", &self.base_url.as_str())
+            .field("timeout", &self.timeout)
+            .field("time_zone", &self.time_zone)
+            .field("defaults", &self.defaults)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EnergyZero {
@@ -201,7 +214,7 @@ impl EnergyZero {
     /// errors of [`request`](Self::request).
     #[doc(alias = "energyPrices")]
     pub async fn energy_prices(&self, query: PriceQuery) -> Result<EnergyPrices> {
-        self.fetch(self.resolve(query, (self.now)())?).await
+        self.fetch(self.resolve(query, self.clock.now())?).await
     }
 
     /// Fetches gas prices: [`energy_prices`](Self::energy_prices) with the energy type set to
@@ -230,15 +243,15 @@ impl EnergyZero {
     /// like [`energy_prices`](Self::energy_prices) otherwise.
     #[doc(alias = "getCurrentPrice")]
     pub async fn current_price(&self, query: PriceQuery) -> Result<Price> {
-        let requested = self.resolve(query, (self.now)())?;
+        let requested = self.resolve(query, self.clock.now())?;
         let mut prices = self.fetch(requested).await?;
-        let mut now = (self.now)();
+        let mut now = self.clock.now();
 
         // A relative query such as `today` may mean another day by now: fetch that day once.
         let current = self.resolve(query, now)?;
         if current != requested {
             prices = self.fetch(current).await?;
-            now = (self.now)();
+            now = self.clock.now();
         }
 
         prices.price_at(now).ok_or(Error::PriceNotFound { at: now })
@@ -396,7 +409,7 @@ impl EnergyZero {
 /// assert_eq!(client.default_interval(), Interval::Quarter);
 /// # Ok::<(), energyzero::Error>(())
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[must_use]
 pub struct EnergyZeroBuilder {
     base_url: String,
@@ -404,7 +417,20 @@ pub struct EnergyZeroBuilder {
     user_agent: Option<String>,
     http: Option<reqwest::Client>,
     time_zone: Option<TimeZone>,
+    clock: Option<Arc<dyn Clock>>,
     defaults: Defaults,
+}
+
+impl fmt::Debug for EnergyZeroBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnergyZeroBuilder")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("user_agent", &self.user_agent)
+            .field("time_zone", &self.time_zone)
+            .field("defaults", &self.defaults)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for EnergyZeroBuilder {
@@ -422,6 +448,7 @@ impl EnergyZeroBuilder {
             user_agent: None,
             http: None,
             time_zone: None,
+            clock: None,
             defaults: Defaults::default(),
         }
     }
@@ -461,6 +488,13 @@ impl EnergyZeroBuilder {
     /// Without an explicit [`timeout`](Self::timeout), the client's own timeout settings apply.
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http = Some(client);
+        self
+    }
+
+    /// Reads the current time from `clock` instead of the [`SystemClock`], for example to
+    /// control "now" in tests. See [`Clock`] for the clocks you can pass.
+    pub fn clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Some(Arc::new(clock));
         self
     }
 
@@ -528,7 +562,7 @@ impl EnergyZeroBuilder {
             timeout,
             time_zone,
             defaults: self.defaults,
-            now: Timestamp::now,
+            clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
         })
     }
 }
@@ -561,8 +595,8 @@ fn parse_base_url(raw: &str) -> Result<Url> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::sync::Mutex;
 
     use jiff::SignedDuration;
     use serde_json::{Value, json};
@@ -571,32 +605,24 @@ mod tests {
 
     use super::*;
 
-    thread_local! {
-        static CLOCK: RefCell<VecDeque<Timestamp>> = const { RefCell::new(VecDeque::new()) };
-    }
-
-    /// Returns the scripted times in order, then keeps returning the last one.
-    fn scripted_now() -> Timestamp {
-        CLOCK.with_borrow_mut(|times| {
+    /// A client for `server` whose clock reads `times` in order, one per reading, and then
+    /// keeps reading the last one.
+    fn client_at(server: &MockServer, times: &[&str]) -> EnergyZero {
+        let times = Mutex::new(times.iter().map(|time| ts(time)).collect::<VecDeque<_>>());
+        let clock = move || {
+            let mut times = times.lock().unwrap();
             if times.len() > 1 {
                 times.pop_front().unwrap()
             } else {
                 *times.front().expect("a scripted time")
             }
-        })
-    }
+        };
 
-    /// A client for `server` whose clock reads `times`, one per call. Async tests run on the
-    /// test's own thread, so the thread-local clock belongs to that test alone.
-    fn client_at(server: &MockServer, times: &[&str]) -> EnergyZero {
-        CLOCK.set(times.iter().map(|time| ts(time)).collect());
-
-        let mut client = EnergyZero::builder()
+        EnergyZero::builder()
             .base_url(server.uri())
+            .clock(clock)
             .build()
-            .unwrap();
-        client.now = scripted_now;
-        client
+            .unwrap()
     }
 
     fn ts(time: &str) -> Timestamp {
