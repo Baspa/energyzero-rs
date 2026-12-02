@@ -187,7 +187,9 @@ prices are published), and invalid input such as a reversed date range, an inval
 ### Raw requests
 
 `client.request::<T, _>(path, &query)` sends a `GET` request to any endpoint relative to the base
-URL and decodes the JSON into any `T: Deserialize`, such as `serde_json::Value`.
+URL and decodes the JSON into any `T: Deserialize`, such as `serde_json::Value`. A path that
+leads outside the base URL, such as an absolute URL or one with `..` segments, fails with
+`Error::InvalidUrl` before anything is sent.
 
 ## Laravel Rust integration
 

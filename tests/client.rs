@@ -123,6 +123,38 @@ async fn an_error_status_wins_over_a_body_that_cannot_be_read() {
 }
 
 #[tokio::test]
+async fn requests_never_leave_the_base_url() {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client = EnergyZero::builder()
+        .base_url(format!("{}/v1/", server.uri()))
+        .build()
+        .unwrap();
+
+    let elsewhere = format!("{}/admin", server.uri());
+    for path in [
+        "../admin",
+        "v1/../../admin",
+        "%2E%2E/admin",
+        elsewhere.as_str(),
+    ] {
+        let error = client
+            .request::<Value, _>(path, &[("interval", "4")])
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, Error::InvalidUrl { url, .. } if url == path),
+            "{path}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn can_get_energy_prices() {
     let server = MockServer::start().await;
     prices_endpoint()

@@ -16,8 +16,8 @@ First pre-release: a Rust port of the PHP package
 
 - Async `EnergyZero` client on `reqwest` with rustls, configured through `EnergyZeroBuilder`
   (base URL, timeout, `User-Agent`, custom `reqwest::Client`, time zone, and the default
-  interval, energy type and VAT setting). `build` rejects a zero timeout, so a Laravel Rust
-  application with `ENERGYZERO_TIMEOUT=0` fails at boot, and a base URL with a query or
+  interval, energy type and VAT setting). `build` rejects a zero timeout (so a Laravel Rust
+  application with `ENERGYZERO_TIMEOUT=0` fails at boot) and a base URL with a query or
   fragment, which joining a path would drop.
 - `PriceQuery` for whole days (`today`, `tomorrow`, `day`, `new`), converted from
   `Europe/Amsterdam` to the UTC range the API expects, with per-query interval, energy type and
@@ -31,7 +31,8 @@ First pre-release: a Rust port of the PHP package
   slot, so moments in gaps, after the last published slot, or after `tillDate` have no price.
 - `EnergyZero::current_price` looks the price up when the response arrives, and fetches the new
   day's prices once when midnight passes while the request is underway.
-- `request` for raw `GET` requests to any endpoint.
+- `request` for raw `GET` requests to any endpoint below the base URL; paths that lead outside
+  it are rejected.
 - `Error` enum separating transport failures, HTTP statuses, decode errors, empty periods and
   invalid input.
 - Optional `laravel` feature with `EnergyZeroConfig` and `EnergyZeroServiceProvider` for

@@ -146,20 +146,14 @@ impl EnergyZero {
     /// Fails with [`Error::Http`] when the request fails or times out, [`Error::Status`] when the
     /// API responds with an unsuccessful status (with an empty body when the body can't be
     /// read), [`Error::Decode`] when the body isn't the
-    /// expected JSON, and [`Error::InvalidUrl`] when `path` can't be joined to the base URL.
+    /// expected JSON, and [`Error::InvalidUrl`] when `path` can't be joined to the base URL or
+    /// leads outside it, such as an absolute URL or a path with `..` segments.
     pub async fn request<T, Q>(&self, path: &str, query: &Q) -> Result<T>
     where
         T: DeserializeOwned,
         Q: Serialize + ?Sized,
     {
-        let path = path.trim_start_matches('/');
-        let url = self
-            .base_url
-            .join(path)
-            .map_err(|error| Error::InvalidUrl {
-                url: path.to_owned(),
-                reason: error.to_string(),
-            })?;
+        let url = self.endpoint(path)?;
 
         let mut request = self.http.get(url).query(query).header(ACCEPT, ACCEPT_VALUE);
         if let Some(timeout) = self.timeout {
@@ -343,6 +337,30 @@ impl EnergyZero {
     #[doc(alias = "cheapest_hours")]
     pub async fn valley_prices(&self, query: PriceQuery, count: usize) -> Result<Vec<Price>> {
         Ok(self.energy_prices(query).await?.valley(count))
+    }
+
+    /// Joins `path` onto the base URL, refusing any path that leads outside it.
+    fn endpoint(&self, path: &str) -> Result<Url> {
+        let invalid = |reason: String| Error::InvalidUrl {
+            url: path.to_owned(),
+            reason,
+        };
+
+        let url = self
+            .base_url
+            .join(path.trim_start_matches('/'))
+            .map_err(|error| invalid(error.to_string()))?;
+
+        // `join` follows absolute URLs and `..` segments. The base URL ends in `/` and has no
+        // query or fragment, so every URL below it starts with it.
+        if !url.as_str().starts_with(self.base_url.as_str()) {
+            return Err(invalid(format!(
+                "the path leads outside the base URL {}",
+                self.base_url
+            )));
+        }
+
+        Ok(url)
     }
 
     fn resolve(&self, query: PriceQuery, now: Timestamp) -> Result<ResolvedQuery> {
@@ -837,6 +855,46 @@ mod tests {
                 matches!(&error, Error::InvalidUrl { url: given, reason }
                     if given == url && reason.contains("query or fragment")),
                 "{url}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_paths_stay_below_the_base_url() {
+        let client = EnergyZero::builder()
+            .base_url("https://api.example.com/v1/")
+            .build()
+            .unwrap();
+
+        for (path, expected) in [
+            ("energyprices", "https://api.example.com/v1/energyprices"),
+            ("/energyprices", "https://api.example.com/v1/energyprices"),
+            (
+                "prices/../energyprices",
+                "https://api.example.com/v1/energyprices",
+            ),
+            ("", "https://api.example.com/v1/"),
+        ] {
+            assert_eq!(client.endpoint(path).unwrap().as_str(), expected, "{path}");
+        }
+
+        for path in [
+            "..",
+            "../admin",
+            "/../admin",
+            "energyprices/../../admin",
+            "%2e%2e/admin",
+            "..\\admin",
+            "https://example.com/v1/energyprices",
+            "http://api.example.com/v1/energyprices",
+            "mailto:prices@example.com",
+        ] {
+            let error = client.endpoint(path).unwrap_err();
+
+            assert!(
+                matches!(&error, Error::InvalidUrl { url, reason }
+                    if url == path && reason.contains("outside the base URL")),
+                "{path}: {error:?}"
             );
         }
     }
