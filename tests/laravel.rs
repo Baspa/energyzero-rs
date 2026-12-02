@@ -166,6 +166,22 @@ async fn an_invalid_base_url_stops_the_application_from_booting() {
 }
 
 #[laravel::test]
+async fn a_zero_timeout_stops_the_application_from_booting() {
+    let error = configure()
+        .with_env("ENERGYZERO_TIMEOUT", "0")
+        .create()
+        .boot()
+        .await
+        .expect_err("booting should fail");
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("the timeout must be longer than zero"),
+        "{message}"
+    );
+}
+
+#[laravel::test]
 async fn an_unknown_time_zone_stops_the_application_from_booting() {
     let error = configure()
         .with_env("ENERGYZERO_TIMEZONE", "Mars/Olympus_Mons")

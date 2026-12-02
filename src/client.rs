@@ -420,7 +420,8 @@ impl EnergyZeroBuilder {
     /// [`DEFAULT_TIMEOUT`]).
     ///
     /// The timeout applies to every request, even with a custom
-    /// [`http_client`](Self::http_client).
+    /// [`http_client`](Self::http_client). A zero timeout would fail every request, so
+    /// [`build`](Self::build) rejects it.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -476,9 +477,13 @@ impl EnergyZeroBuilder {
     /// # Errors
     ///
     /// Fails with [`Error::InvalidUrl`] when the base URL isn't an absolute `http` or `https`
-    /// URL, with [`Error::Time`] when no time zone was set and the time zone database lacks
+    /// URL, with [`Error::ZeroTimeout`] when the timeout is zero, with [`Error::Time`] when no time zone was set and the time zone database lacks
     /// `Europe/Amsterdam`, and with [`Error::Http`] when the HTTP client can't be initialised.
     pub fn build(self) -> Result<EnergyZero> {
+        if self.timeout == Some(Duration::ZERO) {
+            return Err(Error::ZeroTimeout);
+        }
+
         let base_url = parse_base_url(&self.base_url)?;
 
         let time_zone = match self.time_zone {
@@ -808,6 +813,22 @@ mod tests {
                 "{url}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_zero_timeout_is_rejected() {
+        let error = EnergyZero::builder()
+            .timeout(Duration::ZERO)
+            .build()
+            .unwrap_err();
+        assert!(matches!(error, Error::ZeroTimeout), "{error:?}");
+
+        let error = EnergyZero::builder()
+            .http_client(reqwest::Client::new())
+            .timeout(Duration::ZERO)
+            .build()
+            .unwrap_err();
+        assert!(matches!(error, Error::ZeroTimeout), "{error:?}");
     }
 
     #[test]

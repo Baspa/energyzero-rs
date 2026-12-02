@@ -177,9 +177,11 @@ On systems without a time zone database (such as minimal containers without
 ### Errors
 
 Every fallible method returns `energyzero::Result<T>`. The `Error` enum separates transport
-failures and timeouts (`Error::Http`), unsuccessful HTTP statuses (`Error::Status`, which keeps
-the response body when it can be read and has an empty body otherwise), unexpected JSON (`Error::Decode`), periods without prices (`Error::NoPrices`, for example before tomorrow's
-prices are published), and invalid input such as a reversed date range.
+failures and timeouts (`Error::Http`), unsuccessful HTTP statuses (`Error::Status`, with the
+response body when it can be read and an empty body otherwise), unexpected JSON
+(`Error::Decode`), periods without prices (`Error::NoPrices`, for example before tomorrow's
+prices are published), and invalid input such as a reversed date range or a zero timeout
+(`Error::ZeroTimeout`, returned by `build`).
 
 ### Raw requests
 
@@ -223,7 +225,7 @@ pub async fn current_price(energyzero: Inject<EnergyZero>) -> laravel::Result<St
 | Variable | Default |
 | --- | --- |
 | `ENERGYZERO_BASE_URL` | `https://api.energyzero.nl/v1/` |
-| `ENERGYZERO_TIMEOUT` (seconds) | `30` |
+| `ENERGYZERO_TIMEOUT` (seconds, more than 0) | `30` |
 | `ENERGYZERO_INTERVAL` (`quarter`, `hour`, `day`, `week`, `month`, `year`) | `hour` |
 | `ENERGYZERO_ENERGY_TYPE` (`electricity`, `gas`) | `electricity` |
 | `ENERGYZERO_VAT` | `true` |

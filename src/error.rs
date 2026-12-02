@@ -71,6 +71,10 @@ pub enum Error {
         reason: String,
     },
 
+    /// The client's timeout is zero, which would fail every request.
+    #[error("the timeout must be longer than zero")]
+    ZeroTimeout,
+
     /// A date or time zone calculation failed, such as looking up a time zone that the time
     /// zone database doesn't contain.
     #[error("a date or time zone calculation failed")]

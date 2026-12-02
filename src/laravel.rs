@@ -35,7 +35,7 @@
 //! | Variable | Setting | Default |
 //! | --- | --- | --- |
 //! | `ENERGYZERO_BASE_URL` | The API's base URL | `https://api.energyzero.nl/v1/` |
-//! | `ENERGYZERO_TIMEOUT` | The request timeout, in whole seconds | `30` |
+//! | `ENERGYZERO_TIMEOUT` | The request timeout, in whole seconds (more than zero) | `30` |
 //! | `ENERGYZERO_INTERVAL` | The default [`Interval`]: `quarter`, `hour`, `day`, `week`, `month`, `year`, or a code from 3 to 8 | `hour` |
 //! | `ENERGYZERO_ENERGY_TYPE` | The default [`EnergyType`]: `electricity`, `gas`, or the code 1 or 3 | `electricity` |
 //! | `ENERGYZERO_VAT` | Whether prices include VAT by default | `true` |
