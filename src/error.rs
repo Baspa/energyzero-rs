@@ -4,6 +4,8 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use reqwest::StatusCode;
 
+use crate::types::{EnergyType, Interval};
+
 /// A [`Result`](std::result::Result) whose error defaults to this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -60,6 +62,16 @@ pub enum Error {
         start: Date,
         /// The query's end date.
         end: Date,
+    },
+
+    /// The API has no prices at this interval for this energy type: gas prices aren't available
+    /// per quarter-hour.
+    #[error("{energy_type} prices aren't available per {interval}")]
+    UnsupportedInterval {
+        /// The requested interval.
+        interval: Interval,
+        /// The requested energy type.
+        energy_type: EnergyType,
     },
 
     /// A URL, such as the client's base URL, is invalid.

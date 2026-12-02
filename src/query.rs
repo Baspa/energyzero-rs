@@ -93,6 +93,9 @@ impl PriceQuery {
     }
 
     /// Fetch prices at this interval instead of the client's default.
+    ///
+    /// Gas prices aren't available per [`Interval::Quarter`]: fetching them fails with
+    /// [`Error::UnsupportedInterval`].
     pub const fn interval(mut self, interval: Interval) -> Self {
         self.interval = Some(interval);
         self
@@ -134,11 +137,22 @@ impl PriceQuery {
             return Err(Error::InvalidDateRange { start, end });
         }
 
+        let interval = self.interval.unwrap_or(defaults.interval);
+        let energy_type = self.energy_type.unwrap_or(defaults.energy_type);
+
+        // The API answers with an empty series, which would look like unpublished prices.
+        if interval == Interval::Quarter && energy_type == EnergyType::Gas {
+            return Err(Error::UnsupportedInterval {
+                interval,
+                energy_type,
+            });
+        }
+
         Ok(ResolvedQuery {
             from: time_zone.to_timestamp(start.at(0, 0, 0, 0))?,
             till: time_zone.to_timestamp(end.at(23, 59, 59, 999_000_000))?,
-            interval: self.interval.unwrap_or(defaults.interval),
-            energy_type: self.energy_type.unwrap_or(defaults.energy_type),
+            interval,
+            energy_type,
             vat: self.vat.unwrap_or(defaults.vat),
         })
     }
@@ -289,11 +303,11 @@ mod tests {
     #[test]
     fn overrides_replace_the_defaults() {
         let query = PriceQuery::day(date(2024, 1, 15))
-            .interval(Interval::Quarter)
+            .interval(Interval::Week)
             .energy_type(EnergyType::Gas)
             .vat(false);
 
-        assert_eq!(param(query, "interval"), "3");
+        assert_eq!(param(query, "interval"), "6");
         assert_eq!(param(query, "usageType"), "3");
         assert_eq!(param(query, "inclBtw"), "false");
     }
@@ -319,6 +333,50 @@ mod tests {
             .resolve(now(), &amsterdam(), defaults)
             .unwrap();
         assert!(resolved.vat);
+    }
+
+    #[test]
+    fn quarter_hour_gas_prices_are_rejected() {
+        let error = PriceQuery::today()
+            .interval(Interval::Quarter)
+            .energy_type(EnergyType::Gas)
+            .resolve(now(), &amsterdam(), Defaults::default())
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::UnsupportedInterval {
+                interval: Interval::Quarter,
+                energy_type: EnergyType::Gas,
+            }
+        ));
+        assert_eq!(error.to_string(), "gas prices aren't available per quarter");
+
+        // Also when the client's defaults make up the combination.
+        let defaults = Defaults {
+            interval: Interval::Quarter,
+            energy_type: EnergyType::Gas,
+            vat: true,
+        };
+        let query = PriceQuery::today();
+        assert!(matches!(
+            query.resolve(now(), &amsterdam(), defaults),
+            Err(Error::UnsupportedInterval { .. })
+        ));
+
+        // Each half on its own is fine.
+        assert!(
+            query
+                .energy_type(EnergyType::Electricity)
+                .resolve(now(), &amsterdam(), defaults)
+                .is_ok()
+        );
+        assert!(
+            query
+                .interval(Interval::Hour)
+                .resolve(now(), &amsterdam(), defaults)
+                .is_ok()
+        );
     }
 
     #[test]

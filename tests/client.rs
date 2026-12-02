@@ -735,6 +735,32 @@ async fn slow_responses_time_out() {
 }
 
 #[tokio::test]
+async fn quarter_hour_gas_prices_send_no_request() {
+    let server = MockServer::start().await;
+    prices_endpoint()
+        .respond_with(json_fixture("empty.json"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let error = client(&server)
+        .gas_prices(PriceQuery::today().interval(Interval::Quarter))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            Error::UnsupportedInterval {
+                interval: Interval::Quarter,
+                energy_type: EnergyType::Gas,
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_reversed_date_range_sends_no_request() {
     let server = MockServer::start().await;
     prices_endpoint()

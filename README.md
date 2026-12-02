@@ -90,7 +90,7 @@ let gas = PriceQuery::today().energy_type(EnergyType::Gas);
 
 | Interval | API code | Description |
 | --- | --- | --- |
-| `Interval::Quarter` | 3 | 15-minute prices (electricity only) |
+| `Interval::Quarter` | 3 | 15-minute prices (electricity only; gas fails with `Error::UnsupportedInterval`) |
 | `Interval::Hour` | 4 | Hourly prices (default) |
 | `Interval::Day` | 5 | Daily prices |
 | `Interval::Week` | 6 | Weekly prices |
@@ -180,9 +180,9 @@ Every fallible method returns `energyzero::Result<T>`. The `Error` enum separate
 failures and timeouts (`Error::Http`), unsuccessful HTTP statuses (`Error::Status`, with the
 response body when it can be read and an empty body otherwise), unexpected JSON
 (`Error::Decode`), periods without prices (`Error::NoPrices`, for example before tomorrow's
-prices are published), and invalid input such as a reversed date range, an invalid base URL
-(`Error::InvalidUrl`, also for a base URL with a query or fragment) or a zero timeout
-(`Error::ZeroTimeout`); `build` checks the last two.
+prices are published), and invalid input such as a reversed date range, quarter-hour gas prices
+(`Error::UnsupportedInterval`), an invalid base URL (`Error::InvalidUrl`, also for a base URL
+with a query or fragment) or a zero timeout (`Error::ZeroTimeout`); `build` checks the last two.
 
 ### Raw requests
 

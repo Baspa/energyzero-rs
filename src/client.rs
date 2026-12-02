@@ -196,8 +196,9 @@ impl EnergyZero {
     /// # Errors
     ///
     /// Fails with [`Error::NoPrices`] when the API returns no prices for the period, with
-    /// [`Error::InvalidDateRange`] when the query's start date is after its end date, and with
-    /// the errors of [`request`](Self::request).
+    /// [`Error::InvalidDateRange`] when the query's start date is after its end date, with
+    /// [`Error::UnsupportedInterval`] when asking for quarter-hour gas prices, and with the
+    /// errors of [`request`](Self::request).
     #[doc(alias = "energyPrices")]
     pub async fn energy_prices(&self, query: PriceQuery) -> Result<EnergyPrices> {
         self.fetch(self.resolve(query, (self.now)())?).await

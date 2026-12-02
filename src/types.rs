@@ -25,7 +25,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Interval {
-    /// 15-minute prices (code `3`). The API only offers these for electricity.
+    /// 15-minute prices (code `3`). The API only offers these for electricity, so a gas query at
+    /// this interval fails with [`Error::UnsupportedInterval`](crate::Error::UnsupportedInterval).
     Quarter,
     /// Hourly prices (code `4`).
     #[default]

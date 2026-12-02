@@ -34,7 +34,8 @@ First pre-release: a Rust port of the PHP package
 - `request` for raw `GET` requests to any endpoint below the base URL; paths that lead outside
   it are rejected.
 - `Error` enum separating transport failures, HTTP statuses, decode errors, empty periods and
-  invalid input.
+  invalid input. Quarter-hour gas queries fail with `Error::UnsupportedInterval` instead of
+  sending a request that returns no prices.
 - Optional `laravel` feature with `EnergyZeroConfig` and `EnergyZeroServiceProvider` for
   Laravel Rust.
 - Optional `bundled-tzdb` feature for systems without a time zone database.

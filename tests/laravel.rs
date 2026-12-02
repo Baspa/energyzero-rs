@@ -60,11 +60,11 @@ async fn the_client_is_a_singleton(app: Application) {
 async fn environment_variables_configure_the_client() {
     let server = MockServer::start().await;
     prices_endpoint()
-        .and(query_param("interval", "3"))
+        .and(query_param("interval", "5"))
         .and(query_param("usageType", "3"))
         .and(query_param("inclBtw", "false"))
         .and(header("user-agent", "my-app/1.0"))
-        .respond_with(json_fixture("quarter_hourly.json"))
+        .respond_with(json_fixture("gas.json"))
         .expect(1)
         .mount(&server)
         .await;
@@ -72,7 +72,7 @@ async fn environment_variables_configure_the_client() {
     let app = configure()
         .with_env("ENERGYZERO_BASE_URL", server.uri())
         .with_envs([
-            ("ENERGYZERO_INTERVAL", "quarter"),
+            ("ENERGYZERO_INTERVAL", "day"),
             ("ENERGYZERO_ENERGY_TYPE", "gas"),
             ("ENERGYZERO_VAT", "false"),
             ("ENERGYZERO_TIMEOUT", "5"),
@@ -87,7 +87,7 @@ async fn environment_variables_configure_the_client() {
         .energy_prices(PriceQuery::day(date(2023, 5, 1)))
         .await
         .unwrap();
-    assert_eq!(prices.len(), 4);
+    assert_eq!(prices.len(), 2);
 }
 
 #[laravel::test]
