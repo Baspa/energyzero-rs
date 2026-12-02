@@ -75,6 +75,53 @@ async fn failed_requests_return_the_status_and_body() {
     }
 }
 
+/// Answers one connection with `response` and closes it, for responses a mock server won't
+/// send. Returns the server's base URL.
+fn serve_raw_once(response: &'static [u8]) -> String {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        stream.write_all(response).unwrap();
+    });
+
+    format!("http://{address}/")
+}
+
+#[tokio::test]
+async fn an_error_status_wins_over_a_body_that_cannot_be_read() {
+    // The connection closes long before the promised 100 bytes of body arrive.
+    let base_url = serve_raw_once(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+    );
+    let client = EnergyZero::builder().base_url(base_url).build().unwrap();
+
+    let error = client
+        .request::<Value, _>("energyprices", &[("interval", "4")])
+        .await
+        .unwrap_err();
+
+    match error {
+        Error::Status { status, body } => {
+            assert_eq!(status.as_u16(), 503);
+            assert_eq!(body, "");
+        }
+        other => panic!("expected a status error, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn can_get_energy_prices() {
     let server = MockServer::start().await;

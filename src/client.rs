@@ -144,7 +144,8 @@ impl EnergyZero {
     /// # Errors
     ///
     /// Fails with [`Error::Http`] when the request fails or times out, [`Error::Status`] when the
-    /// API responds with an unsuccessful status, [`Error::Decode`] when the body isn't the
+    /// API responds with an unsuccessful status (with an empty body when the body can't be
+    /// read), [`Error::Decode`] when the body isn't the
     /// expected JSON, and [`Error::InvalidUrl`] when `path` can't be joined to the base URL.
     pub async fn request<T, Q>(&self, path: &str, query: &Q) -> Result<T>
     where
@@ -167,15 +168,14 @@ impl EnergyZero {
 
         let response = request.send().await?;
         let status = response.status();
-        let body = response.bytes().await?;
 
         if !status.is_success() {
-            return Err(Error::Status {
-                status,
-                body: String::from_utf8_lossy(&body).into_owned(),
-            });
+            // The status is the error; a body that can't be read only loses the details.
+            let body = response.text().await.unwrap_or_default();
+            return Err(Error::Status { status, body });
         }
 
+        let body = response.bytes().await?;
         serde_json::from_slice(&body).map_err(|source| Error::Decode {
             source,
             body: String::from_utf8_lossy(&body).into_owned(),

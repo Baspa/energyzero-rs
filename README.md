@@ -177,8 +177,8 @@ On systems without a time zone database (such as minimal containers without
 ### Errors
 
 Every fallible method returns `energyzero::Result<T>`. The `Error` enum separates transport
-failures and timeouts (`Error::Http`), unsuccessful HTTP statuses (`Error::Status`), unexpected
-JSON (`Error::Decode`), periods without prices (`Error::NoPrices`, for example before tomorrow's
+failures and timeouts (`Error::Http`), unsuccessful HTTP statuses (`Error::Status`, which keeps
+the response body when it can be read and has an empty body otherwise), unexpected JSON (`Error::Decode`), periods without prices (`Error::NoPrices`, for example before tomorrow's
 prices are published), and invalid input such as a reversed date range.
 
 ### Raw requests
