@@ -180,8 +180,9 @@ Every fallible method returns `energyzero::Result<T>`. The `Error` enum separate
 failures and timeouts (`Error::Http`), unsuccessful HTTP statuses (`Error::Status`, with the
 response body when it can be read and an empty body otherwise), unexpected JSON
 (`Error::Decode`), periods without prices (`Error::NoPrices`, for example before tomorrow's
-prices are published), and invalid input such as a reversed date range or a zero timeout
-(`Error::ZeroTimeout`, returned by `build`).
+prices are published), and invalid input such as a reversed date range, an invalid base URL
+(`Error::InvalidUrl`, also for a base URL with a query or fragment) or a zero timeout
+(`Error::ZeroTimeout`); `build` checks the last two.
 
 ### Raw requests
 

@@ -409,8 +409,9 @@ impl EnergyZeroBuilder {
 
     /// Sends requests to another base URL, such as a mock server in tests.
     ///
-    /// A missing trailing `/` is added, so `http://localhost:8080/v1` and
-    /// `http://localhost:8080/v1/` behave the same.
+    /// It must be an absolute `http` or `https` URL without a query or fragment, since request
+    /// paths are joined onto it. A missing trailing `/` is added, so `http://localhost:8080/v1`
+    /// and `http://localhost:8080/v1/` behave the same.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self
@@ -477,7 +478,7 @@ impl EnergyZeroBuilder {
     /// # Errors
     ///
     /// Fails with [`Error::InvalidUrl`] when the base URL isn't an absolute `http` or `https`
-    /// URL, with [`Error::ZeroTimeout`] when the timeout is zero, with [`Error::Time`] when no time zone was set and the time zone database lacks
+    /// URL or has a query or fragment, with [`Error::ZeroTimeout`] when the timeout is zero, with [`Error::Time`] when no time zone was set and the time zone database lacks
     /// `Europe/Amsterdam`, and with [`Error::Http`] when the HTTP client can't be initialised.
     pub fn build(self) -> Result<EnergyZero> {
         if self.timeout == Some(Duration::ZERO) {
@@ -522,6 +523,13 @@ fn parse_base_url(raw: &str) -> Result<Url> {
     let mut url = Url::parse(raw).map_err(|error| invalid(error.to_string()))?;
     if url.cannot_be_a_base() || !matches!(url.scheme(), "http" | "https") {
         return Err(invalid("expected an absolute http or https URL".to_owned()));
+    }
+
+    // Joining a path onto the base URL would silently drop these.
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(
+            "a base URL can't have a query or fragment".to_owned(),
+        ));
     }
 
     if !url.path().ends_with('/') {
@@ -810,6 +818,24 @@ mod tests {
 
             assert!(
                 matches!(&error, Error::InvalidUrl { url: given, .. } if given == url),
+                "{url}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_base_url_with_a_query_or_fragment_is_rejected() {
+        for url in [
+            "https://api.example.com/v1/?token=secret",
+            "https://api.example.com/v1?",
+            "https://api.example.com/v1/#prices",
+            "https://api.example.com/v1#",
+        ] {
+            let error = EnergyZero::builder().base_url(url).build().unwrap_err();
+
+            assert!(
+                matches!(&error, Error::InvalidUrl { url: given, reason }
+                    if given == url && reason.contains("query or fragment")),
                 "{url}: {error:?}"
             );
         }
