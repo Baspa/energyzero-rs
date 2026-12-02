@@ -84,8 +84,10 @@ impl PriceQuery {
     /// The prices for the next day in the client's time zone, determined when the request is
     /// sent.
     ///
-    /// The API publishes the next day's electricity prices around 14:00 UTC and gas prices
-    /// around 05:00 UTC. Before that, the request fails with [`Error::NoPrices`].
+    /// The API publishes the next day's electricity prices around 14:00 UTC; before that, the
+    /// request fails with [`Error::NoPrices`]. Gas is priced per gas day, from 06:00 to 06:00:
+    /// until the new gas day's price is published early that morning, a gas query for tomorrow
+    /// returns only the hours before 06:00, at today's gas price.
     pub const fn tomorrow() -> Self {
         Self::with_period(Period::Tomorrow)
     }

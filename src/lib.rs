@@ -32,8 +32,9 @@
 //! let average = prices.mean();
 //! let expensive = prices.above(0.30);
 //!
-//! // Gas prices for tomorrow, once published (around 05:00 UTC).
-//! let gas = client.energy_prices(PriceQuery::tomorrow().energy_type(EnergyType::Gas)).await?;
+//! // Today's gas prices. A gas day runs from 06:00 to 06:00, so the hours before 06:00
+//! // carry the previous gas day's price.
+//! let gas = client.energy_prices(PriceQuery::today().energy_type(EnergyType::Gas)).await?;
 //! # Ok(())
 //! # }
 //! ```

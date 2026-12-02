@@ -35,10 +35,16 @@ The client is async, so you also need a runtime such as [Tokio](https://tokio.rs
 
 ## Price availability
 
-| Energy type | Today's prices | Tomorrow's prices |
+| Energy type | A price applies to | New prices are published |
 | --- | --- | --- |
-| Electricity | Available from 00:00 | Published around **14:00 UTC** (15:00 CET / 16:00 CEST) |
-| Gas | Available from 06:00 CET | Published around **05:00 UTC** (06:00 CET / 07:00 CEST) |
+| Electricity | One hour or quarter-hour of a calendar day | Tomorrow's, around **14:00 UTC** (15:00 CET / 16:00 CEST) |
+| Gas | A gas day, from **06:00 to 06:00** local time | The new gas day's, early on that day itself |
+
+The API still returns gas prices per calendar day, hour by hour: the hours before 06:00 carry the
+previous gas day's price. So `current_price` for gas works before 06:00 as well, and a gas query
+for tomorrow returns only tomorrow's hours before 06:00 until the new gas day's price is out (the
+PHP client puts that around 05:00 UTC). Between 06:00 and that moment, `current_price` for gas
+fails with `Error::PriceNotFound` instead of returning a stale price.
 
 ## Usage
 

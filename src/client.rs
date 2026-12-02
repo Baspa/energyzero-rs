@@ -601,6 +601,59 @@ mod tests {
             .await;
     }
 
+    /// Live hourly gas prices for 2 December 2026 in Amsterdam, captured that morning: 1.02
+    /// (the gas day of 1 December) until 06:00, then 0.99.
+    const GAS_DAY: &str = include_str!("../tests/fixtures/gas_day.json");
+
+    /// The same day's gas prices, captured the evening before: only the hours before 06:00.
+    const GAS_BEFORE_NEW_GAS_DAY: &str =
+        include_str!("../tests/fixtures/gas_before_new_gas_day.json");
+
+    fn fixture(json: &str) -> Value {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_current_gas_price_before_six_comes_from_todays_prices() {
+        let server = MockServer::start().await;
+        serve_day(&server, "2026-12-01T23:00:00.000Z", fixture(GAS_DAY), 2).await;
+        let query = PriceQuery::today().energy_type(EnergyType::Gas);
+
+        // 03:30 in Amsterdam on 2 December: still the gas day that started on 1 December.
+        let client = client_at(&server, &["2026-12-02T02:30:00Z"]);
+        let price = client.current_price(query).await.unwrap();
+        assert_eq!(price.reading_date, ts("2026-12-02T02:00:00Z"));
+        assert_eq!(price.price, 1.02);
+
+        // 07:30: the gas day of 2 December.
+        let client = client_at(&server, &["2026-12-02T06:30:00Z"]);
+        let price = client.current_price(query).await.unwrap();
+        assert_eq!(price.reading_date, ts("2026-12-02T06:00:00Z"));
+        assert_eq!(price.price, 0.99);
+    }
+
+    #[tokio::test]
+    async fn the_current_gas_price_is_not_found_until_the_new_gas_day_is_published() {
+        let server = MockServer::start().await;
+        serve_day(
+            &server,
+            "2026-12-01T23:00:00.000Z",
+            fixture(GAS_BEFORE_NEW_GAS_DAY),
+            2,
+        )
+        .await;
+        let query = PriceQuery::today().energy_type(EnergyType::Gas);
+
+        // 05:59 in Amsterdam: the previous gas day still applies.
+        let client = client_at(&server, &["2026-12-02T04:59:00Z"]);
+        assert_eq!(client.current_price(query).await.unwrap().price, 1.02);
+
+        // 06:30: a new gas day whose price isn't published yet.
+        let client = client_at(&server, &["2026-12-02T05:30:00Z"]);
+        let error = client.current_price(query).await.unwrap_err();
+        assert!(matches!(error, Error::PriceNotFound { .. }), "{error:?}");
+    }
+
     #[tokio::test]
     async fn current_price_uses_the_time_the_response_arrived() {
         let server = MockServer::start().await;

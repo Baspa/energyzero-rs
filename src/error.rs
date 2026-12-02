@@ -39,9 +39,9 @@ pub enum Error {
         body: String,
     },
 
-    /// The API returned no prices for the period, for example because tomorrow's prices aren't
-    /// published yet. Electricity prices for the next day appear around 14:00 UTC, gas prices
-    /// around 05:00 UTC.
+    /// The API returned no prices for the period, for example because tomorrow's electricity
+    /// prices aren't published yet (they appear around 14:00 UTC). Gas is priced per gas day,
+    /// from 06:00 to 06:00, so a gas query for tomorrow already returns the hours before 06:00.
     #[error("no energy prices found for this period")]
     NoPrices,
 
