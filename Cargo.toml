@@ -26,7 +26,7 @@ laravel = ["dep:laravel-rust"]
 bundled-tzdb = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
-jiff = "1"
+jiff = { version = "1", features = ["serde"] }
 laravel-rust = { version = "0.1.2", default-features = false, optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
 serde = { version = "1", features = ["derive"] }

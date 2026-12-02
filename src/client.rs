@@ -1,28 +1,29 @@
 //! The async HTTP client and its builder.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jiff::Timestamp;
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use reqwest::Url;
+use jiff::{SignedDuration, Timestamp, ToSpan};
 use reqwest::header::ACCEPT;
+use reqwest::{StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Error, Result};
 use crate::model::{EnergyPrices, Price};
-use crate::query::{Defaults, PriceQuery, ResolvedQuery};
-use crate::types::{EnergyType, Interval};
+use crate::query::{Defaults, PriceOptions, PriceQuery, ResolvedOptions};
+use crate::types::{EnergyType, Interval, PriceType};
 
-/// The API's base URL.
-pub const DEFAULT_BASE_URL: &str = "https://api.energyzero.nl/v1/";
+/// The base URL of EnergyZero's public API.
+pub const DEFAULT_BASE_URL: &str = "https://public.api.energyzero.nl/public/v1/";
 
 /// How long a request may take before it fails, unless configured otherwise.
-///
-/// The API sometimes takes tens of seconds to answer, so the default is generous.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The time zone in which a [`PriceQuery`]'s days and the hours of
@@ -36,25 +37,34 @@ pub const DEFAULT_USER_AGENT: &str = concat!(
     " (+https://github.com/Baspa/energyzero-rs)"
 );
 
-/// The `Accept` header the original PHP client sends.
+/// The time zone of the API's `date` parameter: prices are per Dutch day.
+const API_TIME_ZONE: &str = "Europe/Amsterdam";
+
+/// The `Accept` header the PHP package sends.
 const ACCEPT_VALUE: &str = "application/json, text/plain";
 
-/// An async client for EnergyZero's dynamic energy prices.
+/// The error code with which the API reports that it has no prices for a date (gRPC's
+/// `NOT_FOUND`).
+const NO_PRICES_CODE: i64 = 5;
+
+/// An async client for EnergyZero's dynamic electricity and gas prices.
 ///
 /// The client is cheap to clone: clones share one connection pool. Its defaults (hourly
-/// electricity prices including VAT, in `Europe/Amsterdam`) are set with
+/// electricity market prices with VAT, in `Europe/Amsterdam`) are set with
 /// [`EnergyZero::builder`], and each [`PriceQuery`] may override them.
 ///
 /// ```no_run
-/// use energyzero::{EnergyZero, PriceQuery};
+/// use energyzero::{EnergyZero, PriceOptions, PriceQuery};
 ///
 /// # async fn run() -> energyzero::Result<()> {
 /// let client = EnergyZero::new()?;
 ///
+/// let now = client.current_price(PriceOptions::new()).await?;
+/// println!("Now: €{:.4}/kWh", now.price);
+///
 /// let prices = client.energy_prices(PriceQuery::today()).await?;
 /// let cheapest = prices.lowest().expect("the API returned prices");
-///
-/// println!("Cheapest at {}: €{:.2}/kWh", cheapest.reading_date, cheapest.price);
+/// println!("Cheapest at {}: €{:.4}/kWh", cheapest.start, cheapest.price);
 /// # Ok(())
 /// # }
 /// ```
@@ -64,6 +74,7 @@ pub struct EnergyZero {
     base_url: Url,
     timeout: Option<Duration>,
     time_zone: TimeZone,
+    api_time_zone: TimeZone,
     defaults: Defaults,
     clock: Arc<dyn Clock>,
 }
@@ -77,6 +88,12 @@ impl fmt::Debug for EnergyZero {
             .field("defaults", &self.defaults)
             .finish_non_exhaustive()
     }
+}
+
+/// The prices of one response, and the Dutch days their slots start on.
+struct DayPrices {
+    prices: Vec<Price>,
+    covered: Vec<Date>,
 }
 
 impl EnergyZero {
@@ -114,7 +131,7 @@ impl EnergyZero {
         &self.time_zone
     }
 
-    /// The interval used when a query doesn't set one.
+    /// The electricity interval used when a query doesn't set one. Gas is always daily.
     #[must_use]
     pub const fn default_interval(&self) -> Interval {
         self.defaults.interval
@@ -126,29 +143,32 @@ impl EnergyZero {
         self.defaults.energy_type
     }
 
-    /// Whether prices include VAT when a query doesn't say.
+    /// The price type used when a query doesn't set one.
     #[must_use]
-    pub const fn default_vat(&self) -> bool {
-        self.defaults.vat
+    pub const fn default_price_type(&self) -> PriceType {
+        self.defaults.price_type
     }
 
     /// Sends a `GET` request to an endpoint relative to the base URL and decodes its JSON.
     ///
-    /// This is the escape hatch for endpoints or parameters the typed methods don't cover.
-    /// `query` is anything [`reqwest::RequestBuilder::query`] accepts, such as a slice of
-    /// pairs or a struct deriving `Serialize`. Decode into [`serde_json::Value`] to inspect an
-    /// unknown response.
+    /// This is the escape hatch for calls of your own. `query` is anything
+    /// [`reqwest::RequestBuilder::query`] accepts, such as a slice of pairs or a struct deriving
+    /// `Serialize`. Decode into [`serde_json::Value`] to inspect an unknown response.
     ///
     /// ```no_run
-    /// # async fn run(client: energyzero::EnergyZero) -> energyzero::Result<()> {
+    /// use energyzero::EnergyZero;
+    ///
+    /// # async fn run() -> energyzero::Result<()> {
+    /// let client = EnergyZero::new()?;
     /// let raw: serde_json::Value = client
-    ///     .request("energyprices", &[
-    ///         ("fromDate", "2024-01-14T23:00:00.000Z"),
-    ///         ("tillDate", "2024-01-15T22:59:59.999Z"),
-    ///         ("interval", "4"),
-    ///         ("usageType", "1"),
-    ///         ("inclBtw", "true"),
-    ///     ])
+    ///     .request(
+    ///         "prices",
+    ///         &[
+    ///             ("energyType", "ENERGY_TYPE_ELECTRICITY"),
+    ///             ("date", "02-12-2026"),
+    ///             ("interval", "INTERVAL_QUARTER"),
+    ///         ],
+    ///     )
     ///     .await?;
     /// # Ok(())
     /// # }
@@ -156,11 +176,12 @@ impl EnergyZero {
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::Http`] when the request fails or times out, [`Error::Status`] when the
-    /// API responds with an unsuccessful status (with an empty body when the body can't be
-    /// read), [`Error::Decode`] when the body isn't the
-    /// expected JSON, and [`Error::InvalidUrl`] when `path` can't be joined to the base URL or
-    /// leads outside it, such as an absolute URL or a path with `..` segments.
+    /// Fails with [`Error::Http`] when the request fails or times out, with
+    /// [`Error::NotPublished`] when the API answers that it has no prices for the date, with
+    /// [`Error::Status`] for any other unsuccessful status (with an empty body when the body
+    /// can't be read), with [`Error::Decode`] when the body isn't the expected JSON, and with
+    /// [`Error::InvalidUrl`] when `path` can't be joined to the base URL or leads outside it,
+    /// such as an absolute URL or a path with `..` segments.
     pub async fn request<T, Q>(&self, path: &str, query: &Q) -> Result<T>
     where
         T: DeserializeOwned,
@@ -179,7 +200,7 @@ impl EnergyZero {
         if !status.is_success() {
             // The status is the error; a body that can't be read only loses the details.
             let body = response.text().await.unwrap_or_default();
-            return Err(Error::Status { status, body });
+            return Err(status_error(status, body));
         }
 
         let body = response.bytes().await?;
@@ -189,18 +210,25 @@ impl EnergyZero {
         })
     }
 
-    /// Fetches the prices a query asks for.
+    /// Fetches the prices a query asks for, in chronological order.
+    ///
+    /// The API serves one Dutch day per request and includes the day before it, so the client
+    /// requests every other Dutch day the period touches, newest first, and keeps the slots
+    /// that start in the period. Days that aren't published yet have no prices: the result
+    /// holds the published part of the period.
     ///
     /// ```no_run
     /// use energyzero::jiff::civil::date;
-    /// use energyzero::{EnergyZero, Interval, PriceQuery};
+    /// use energyzero::{EnergyZero, Interval, PriceQuery, PriceType};
     ///
     /// # async fn run() -> energyzero::Result<()> {
     /// let client = EnergyZero::new()?;
-    /// let query = PriceQuery::day(date(2024, 1, 15)).interval(Interval::Quarter);
+    /// let query = PriceQuery::new(date(2026, 11, 12), date(2026, 11, 13))
+    ///     .interval(Interval::Quarter)
+    ///     .price_type(PriceType::AllInWithVat);
     ///
     /// for price in &client.energy_prices(query).await? {
-    ///     println!("{}: €{:.4}", price.reading_date, price.price);
+    ///     println!("{}: €{:.4}", price.start, price.price);
     /// }
     /// # Ok(())
     /// # }
@@ -208,17 +236,44 @@ impl EnergyZero {
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::NoPrices`] when the API returns no prices for the period, with
-    /// [`Error::InvalidDateRange`] when the query's start date is after its end date, with
-    /// [`Error::UnsupportedInterval`] when asking for quarter-hour gas prices, and with the
-    /// errors of [`request`](Self::request).
+    /// Fails with [`Error::NoPrices`] when none of the days has prices, with
+    /// [`Error::UnsupportedInterval`] for an interval the energy type doesn't offer, with
+    /// [`Error::InvalidDateRange`] when the start date is after the end date (both before
+    /// sending a request), with [`Error::UnexpectedResponse`] when a response isn't in the
+    /// API's format, and like [`request`](Self::request) otherwise.
     #[doc(alias = "energyPrices")]
     pub async fn energy_prices(&self, query: PriceQuery) -> Result<EnergyPrices> {
-        self.fetch(self.resolve(query, self.clock.now())?).await
+        let query = query.resolve(self.clock.now(), &self.time_zone, self.defaults)?;
+        let mut prices = BTreeMap::new();
+        let mut covered = HashSet::new();
+
+        for date in query.api_dates(&self.api_time_zone)? {
+            if covered.contains(&date) {
+                continue;
+            }
+
+            let day = self.prices_for_api_date(date, query.options).await?;
+            covered.extend(day.covered);
+            prices.extend(
+                day.prices
+                    .into_iter()
+                    .filter(|price| query.contains(price.start))
+                    .map(|price| (price.start, price)),
+            );
+        }
+
+        if prices.is_empty() {
+            return Err(Error::NoPrices);
+        }
+
+        Ok(EnergyPrices::new(prices.into_values().collect()))
     }
 
     /// Fetches gas prices: [`energy_prices`](Self::energy_prices) with the energy type set to
     /// [`EnergyType::Gas`].
+    ///
+    /// A gas price belongs to the day its gas day starts on: the price for 13 November runs
+    /// from 06:00 on 13 November to 06:00 on 14 November, Dutch time.
     ///
     /// # Errors
     ///
@@ -228,65 +283,91 @@ impl EnergyZero {
         self.energy_prices(query.energy_type(EnergyType::Gas)).await
     }
 
-    /// Fetches a query's prices and returns the one that applies right now.
+    /// The price of the slot that is running now: the current quarter-hour or hour for
+    /// electricity, the current gas day for gas.
     ///
-    /// Pass [`PriceQuery::today()`], optionally with overrides such as
-    /// `PriceQuery::today().energy_type(EnergyType::Gas)`.
+    /// The client asks for today's Dutch day, and for the day before when today's prices don't
+    /// cover the current moment (before 06:00 Dutch time, the current gas day started the
+    /// previous morning). It reads the time again after each response, so a slow response
+    /// can't return a slot that has ended meanwhile, and it also asks for the new day when
+    /// midnight passes while a request is underway.
     ///
-    /// The price is looked up at the moment the response arrives, not when the request was sent.
-    /// When the local day changes while the request is underway (around midnight), the query no
-    /// longer means the same day, so the client fetches the new day's prices once more.
+    /// ```no_run
+    /// use energyzero::{EnergyType, EnergyZero, PriceOptions};
+    ///
+    /// # async fn run() -> energyzero::Result<()> {
+    /// let client = EnergyZero::new()?;
+    ///
+    /// let electricity = client.current_price(PriceOptions::new()).await?;
+    /// let gas = client
+    ///     .current_price(PriceOptions::new().energy_type(EnergyType::Gas))
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::PriceNotFound`] when no returned price covers the current moment, and
-    /// like [`energy_prices`](Self::energy_prices) otherwise.
+    /// Fails with [`Error::PriceNotFound`] when no published price covers the current moment,
+    /// with [`Error::UnsupportedInterval`] for an interval the energy type doesn't offer, and
+    /// like [`request`](Self::request) otherwise.
     #[doc(alias = "getCurrentPrice")]
-    pub async fn current_price(&self, query: PriceQuery) -> Result<Price> {
-        let requested = self.resolve(query, self.clock.now())?;
-        let mut prices = self.fetch(requested).await?;
+    pub async fn current_price(&self, options: PriceOptions) -> Result<Price> {
+        let options = options.resolve(self.defaults)?;
         let mut now = self.clock.now();
+        let today = self.api_date(now);
+        let mut dates = vec![today, today.yesterday()?];
+        let mut index = 0;
 
-        // A relative query such as `today` may mean another day by now: fetch that day once.
-        let current = self.resolve(query, now)?;
-        if current != requested {
-            prices = self.fetch(current).await?;
+        while let Some(&date) = dates.get(index) {
+            let day = self.prices_for_api_date(date, options).await?;
             now = self.clock.now();
+
+            if let Some(price) = day.prices.into_iter().find(|price| price.contains(now)) {
+                return Ok(price);
+            }
+
+            let current = self.api_date(now);
+            if current > today && !dates.contains(&current) {
+                dates.insert(index + 1, current);
+            }
+            index += 1;
         }
 
-        prices.price_at(now).ok_or(Error::PriceNotFound { at: now })
+        Err(Error::PriceNotFound { at: now })
     }
 
-    /// Fetches a query's prices and keeps those starting on one of `hours` (0 to 23), in the
-    /// client's time zone.
+    /// Fetches a query's hourly prices and keeps those starting in one of `hours` (0 to 23), in
+    /// the client's time zone.
+    ///
+    /// The prices are always hourly, whatever interval the query or the client sets. On the day
+    /// the clocks go back, an hour occurs twice, so it matches two slots.
     ///
     /// # Errors
     ///
-    /// Fails like [`energy_prices`](Self::energy_prices).
+    /// Fails with [`Error::UnsupportedInterval`] for gas, which only has daily prices, before
+    /// sending a request, and like [`energy_prices`](Self::energy_prices) otherwise.
     #[doc(alias = "getPricesForHours")]
     pub async fn prices_for_hours(&self, query: PriceQuery, hours: &[i8]) -> Result<Vec<Price>> {
-        let prices = self.energy_prices(query).await?;
+        let prices = self.energy_prices(query.interval(Interval::Hour)).await?;
 
         Ok(prices.at_hours(hours, &self.time_zone))
     }
 
-    /// Fetches a query's prices and returns their average, as the API reports it (or the mean of
-    /// the prices when the API leaves it out).
+    /// Fetches a query's prices and returns their unrounded mean.
     ///
     /// # Errors
     ///
     /// Fails like [`energy_prices`](Self::energy_prices).
     #[doc(alias = "getAveragePriceForPeriod")]
     pub async fn average_price(&self, query: PriceQuery) -> Result<f64> {
-        let prices = self.energy_prices(query).await?;
-
-        prices
-            .average
-            .or_else(|| prices.mean())
+        self.energy_prices(query)
+            .await?
+            .average()
             .ok_or(Error::NoPrices)
     }
 
-    /// Fetches a query's prices and returns the lowest.
+    /// Fetches a query's prices and returns the lowest; the earliest one when several tie.
     ///
     /// # Errors
     ///
@@ -299,7 +380,7 @@ impl EnergyZero {
             .ok_or(Error::NoPrices)
     }
 
-    /// Fetches a query's prices and returns the highest.
+    /// Fetches a query's prices and returns the highest; the earliest one when several tie.
     ///
     /// # Errors
     ///
@@ -348,7 +429,6 @@ impl EnergyZero {
     ///
     /// Fails like [`energy_prices`](Self::energy_prices).
     #[doc(alias = "getValleyHours")]
-    #[doc(alias = "cheapest_hours")]
     pub async fn valley_prices(&self, query: PriceQuery, count: usize) -> Result<Vec<Price>> {
         Ok(self.energy_prices(query).await?.valley(count))
     }
@@ -377,18 +457,113 @@ impl EnergyZero {
         Ok(url)
     }
 
-    fn resolve(&self, query: PriceQuery, now: Timestamp) -> Result<ResolvedQuery> {
-        query.resolve(now, &self.time_zone, self.defaults)
+    /// The Dutch day of an instant.
+    fn api_date(&self, instant: Timestamp) -> Date {
+        self.api_time_zone.to_datetime(instant).date()
     }
 
-    async fn fetch(&self, query: ResolvedQuery) -> Result<EnergyPrices> {
-        let prices: EnergyPrices = self.request("energyprices", &query.params()).await?;
+    /// Requests one Dutch day. A day the API has no prices for yet has no slots.
+    async fn prices_for_api_date(&self, date: Date, options: ResolvedOptions) -> Result<DayPrices> {
+        let response: Value = match self.request("prices", &options.params(date)).await {
+            Ok(response) => response,
+            Err(Error::NotPublished { .. }) => {
+                return Ok(DayPrices {
+                    prices: Vec::new(),
+                    covered: vec![date],
+                });
+            }
+            Err(error) => return Err(error),
+        };
 
-        if prices.is_empty() {
-            return Err(Error::NoPrices);
+        let prices = self.parse_prices(&response, options)?;
+        let mut covered = vec![date];
+        for price in &prices {
+            let day = self.api_date(price.start);
+            if !covered.contains(&day) {
+                covered.push(day);
+            }
         }
 
-        Ok(prices)
+        Ok(DayPrices { prices, covered })
+    }
+
+    /// Reads the list of the requested price type from a response.
+    fn parse_prices(&self, response: &Value, options: ResolvedOptions) -> Result<Vec<Price>> {
+        let key = options.price_type.key();
+        let entries = response.get(key).and_then(Value::as_array).ok_or_else(|| {
+            Error::UnexpectedResponse {
+                reason: format!("no `{key}` prices"),
+            }
+        })?;
+
+        entries
+            .iter()
+            .map(|entry| self.parse_price(entry, options.interval))
+            .collect()
+    }
+
+    /// Reads one `{start, end, price: {value}}` entry. The value is a decimal string, but a
+    /// JSON number is accepted too, and a missing end follows from the interval.
+    fn parse_price(&self, entry: &Value, interval: Interval) -> Result<Price> {
+        let unexpected = || Error::UnexpectedResponse {
+            reason: format!("a price in an unexpected format: {entry}"),
+        };
+        let timestamp = |value: &Value| value.as_str()?.parse::<Timestamp>().ok();
+
+        let start = entry
+            .get("start")
+            .and_then(timestamp)
+            .ok_or_else(unexpected)?;
+
+        let price = match entry.get("price").and_then(|price| price.get("value")) {
+            Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+            Some(Value::Number(number)) => number.as_f64(),
+            _ => None,
+        }
+        .filter(|price| price.is_finite())
+        .ok_or_else(unexpected)?;
+
+        let end = match entry.get("end") {
+            None | Some(Value::Null) => self.slot_end(start, interval)?,
+            Some(end) => timestamp(end)
+                .filter(|end| *end > start)
+                .ok_or_else(unexpected)?,
+        };
+
+        Ok(Price::new(start, end, price))
+    }
+
+    /// When a slot of `interval` that starts at `start` ends; a gas day lasts 23 to 25 hours.
+    fn slot_end(&self, start: Timestamp, interval: Interval) -> Result<Timestamp> {
+        let end = match interval {
+            Interval::Quarter => start.checked_add(SignedDuration::from_mins(15))?,
+            Interval::Hour => start.checked_add(SignedDuration::from_hours(1))?,
+            Interval::Day => {
+                let local = self.api_time_zone.to_datetime(start).checked_add(1.day())?;
+                self.api_time_zone.to_timestamp(local)?
+            }
+        };
+
+        Ok(end)
+    }
+}
+
+/// The error for an unsuccessful response, with the API's explanation when it sent one.
+fn status_error(status: StatusCode, body: String) -> Error {
+    let error: Option<Value> = serde_json::from_str(&body).ok();
+    let field = |name: &str| error.as_ref().and_then(|error| error.get(name));
+    let message = field("message").and_then(Value::as_str).map(str::to_owned);
+
+    if status == StatusCode::NOT_FOUND
+        && field("code").and_then(Value::as_i64) == Some(NO_PRICES_CODE)
+    {
+        return Error::NotPublished { message };
+    }
+
+    Error::Status {
+        status,
+        message,
+        body,
     }
 }
 
@@ -397,12 +572,12 @@ impl EnergyZero {
 /// ```
 /// use std::time::Duration;
 ///
-/// use energyzero::{EnergyType, EnergyZero, Interval};
+/// use energyzero::{EnergyType, EnergyZero, Interval, PriceType};
 ///
 /// let client = EnergyZero::builder()
 ///     .default_interval(Interval::Quarter)
 ///     .default_energy_type(EnergyType::Electricity)
-///     .default_vat(false)
+///     .default_price_type(PriceType::AllInWithVat)
 ///     .timeout(Duration::from_secs(10))
 ///     .build()?;
 ///
@@ -453,7 +628,8 @@ impl EnergyZeroBuilder {
         }
     }
 
-    /// Sends requests to another base URL, such as a mock server in tests.
+    /// Sends requests to another base URL, such as a proxy or a mock server in tests. The client
+    /// requests the relative path `prices`.
     ///
     /// It must be an absolute `http` or `https` URL without a query or fragment, since request
     /// paths are joined onto it. A missing trailing `/` is added, so `http://localhost:8080/v1`
@@ -499,13 +675,17 @@ impl EnergyZeroBuilder {
     }
 
     /// Interprets query days and hours in this time zone instead of `Europe/Amsterdam`.
+    ///
+    /// The client then requests every Dutch day a query's days touch and keeps the slots that
+    /// start inside them. The current price doesn't depend on it.
+    #[doc(alias = "setTimezone")]
     pub fn time_zone(mut self, time_zone: TimeZone) -> Self {
         self.time_zone = Some(time_zone);
         self
     }
 
-    /// Fetches prices at this interval when a query doesn't set one (the default is
-    /// [`Interval::Hour`]).
+    /// Fetches electricity prices at this interval when a query doesn't set one (the default is
+    /// [`Interval::Hour`]). Gas is always daily, so this doesn't apply to it.
     #[doc(alias = "setDefaultInterval")]
     pub const fn default_interval(mut self, interval: Interval) -> Self {
         self.defaults.interval = interval;
@@ -520,9 +700,11 @@ impl EnergyZeroBuilder {
         self
     }
 
-    /// Includes VAT in the prices when a query doesn't say (the default is `true`).
-    pub const fn default_vat(mut self, include: bool) -> Self {
-        self.defaults.vat = include;
+    /// Reads this price type when a query doesn't set one (the default is
+    /// [`PriceType::MarketWithVat`]).
+    #[doc(alias = "setDefaultPriceType")]
+    pub const fn default_price_type(mut self, price_type: PriceType) -> Self {
+        self.defaults.price_type = price_type;
         self
     }
 
@@ -531,15 +713,16 @@ impl EnergyZeroBuilder {
     /// # Errors
     ///
     /// Fails with [`Error::InvalidUrl`] when the base URL isn't an absolute `http` or `https`
-    /// URL or has a query or fragment, with [`Error::ZeroTimeout`] when the timeout is zero, with [`Error::Time`] when no time zone was set and the time zone database lacks
-    /// `Europe/Amsterdam`, and with [`Error::Http`] when the HTTP client can't be initialised.
+    /// URL or has a query or fragment, with [`Error::ZeroTimeout`] when the timeout is zero,
+    /// with [`Error::Time`] when the time zone database lacks `Europe/Amsterdam`, and with
+    /// [`Error::Http`] when the HTTP client can't be initialised.
     pub fn build(self) -> Result<EnergyZero> {
         if self.timeout == Some(Duration::ZERO) {
             return Err(Error::ZeroTimeout);
         }
 
         let base_url = parse_base_url(&self.base_url)?;
-
+        let api_time_zone = TimeZone::get(API_TIME_ZONE)?;
         let time_zone = match self.time_zone {
             Some(time_zone) => time_zone,
             None => TimeZone::get(DEFAULT_TIME_ZONE)?,
@@ -561,6 +744,7 @@ impl EnergyZeroBuilder {
             base_url,
             timeout,
             time_zone,
+            api_time_zone,
             defaults: self.defaults,
             clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
         })
@@ -595,226 +779,33 @@ fn parse_base_url(raw: &str) -> Result<Url> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-
-    use jiff::SignedDuration;
-    use serde_json::{Value, json};
-    use wiremock::matchers::{method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use serde_json::json;
 
     use super::*;
 
-    /// A client for `server` whose clock reads `times` in order, one per reading, and then
-    /// keeps reading the last one.
-    fn client_at(server: &MockServer, times: &[&str]) -> EnergyZero {
-        let times = Mutex::new(times.iter().map(|time| ts(time)).collect::<VecDeque<_>>());
-        let clock = move || {
-            let mut times = times.lock().unwrap();
-            if times.len() > 1 {
-                times.pop_front().unwrap()
-            } else {
-                *times.front().expect("a scripted time")
-            }
-        };
-
-        EnergyZero::builder()
-            .base_url(server.uri())
-            .clock(clock)
-            .build()
-            .unwrap()
+    fn ts(text: &str) -> Timestamp {
+        text.parse().unwrap()
     }
 
-    fn ts(time: &str) -> Timestamp {
-        time.parse().unwrap()
-    }
-
-    /// An hourly API response with one price per hour from `first`, priced 0.01 apart.
-    fn hourly(first: &str, hours: i64) -> Value {
-        let first = ts(first);
-        let prices: Vec<Value> = (0..hours)
-            .map(|hour| {
-                let reading_date = first + SignedDuration::from_hours(hour);
-                json!({ "readingDate": reading_date.to_string(), "price": 0.2 + 0.01 * hour as f64 })
-            })
-            .collect();
-        let till = first + SignedDuration::from_hours(hours) - SignedDuration::from_millis(1);
-
-        json!({
-            "Prices": prices,
-            "intervalType": 4,
-            "fromDate": first.to_string(),
-            "tillDate": till.to_string(),
-        })
-    }
-
-    /// Serves `body` for the day starting at `from`, and expects `requests` such requests.
-    async fn serve_day(server: &MockServer, from: &str, body: Value, requests: u64) {
-        Mock::given(method("GET"))
-            .and(path("/energyprices"))
-            .and(query_param("fromDate", from))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(requests)
-            .mount(server)
-            .await;
-    }
-
-    /// Live hourly gas prices for 2 December 2026 in Amsterdam, captured that morning: 1.02
-    /// (the gas day of 1 December) until 06:00, then 0.99.
-    const GAS_DAY: &str = include_str!("../tests/fixtures/gas_day.json");
-
-    /// The same day's gas prices, captured the evening before: only the hours before 06:00.
-    const GAS_BEFORE_NEW_GAS_DAY: &str =
-        include_str!("../tests/fixtures/gas_before_new_gas_day.json");
-
-    fn fixture(json: &str) -> Value {
-        serde_json::from_str(json).unwrap()
-    }
-
-    #[tokio::test]
-    async fn the_current_gas_price_before_six_comes_from_todays_prices() {
-        let server = MockServer::start().await;
-        serve_day(&server, "2026-12-01T23:00:00.000Z", fixture(GAS_DAY), 2).await;
-        let query = PriceQuery::today().energy_type(EnergyType::Gas);
-
-        // 03:30 in Amsterdam on 2 December: still the gas day that started on 1 December.
-        let client = client_at(&server, &["2026-12-02T02:30:00Z"]);
-        let price = client.current_price(query).await.unwrap();
-        assert_eq!(price.reading_date, ts("2026-12-02T02:00:00Z"));
-        assert_eq!(price.price, 1.02);
-
-        // 07:30: the gas day of 2 December.
-        let client = client_at(&server, &["2026-12-02T06:30:00Z"]);
-        let price = client.current_price(query).await.unwrap();
-        assert_eq!(price.reading_date, ts("2026-12-02T06:00:00Z"));
-        assert_eq!(price.price, 0.99);
-    }
-
-    #[tokio::test]
-    async fn the_current_gas_price_is_not_found_until_the_new_gas_day_is_published() {
-        let server = MockServer::start().await;
-        serve_day(
-            &server,
-            "2026-12-01T23:00:00.000Z",
-            fixture(GAS_BEFORE_NEW_GAS_DAY),
-            2,
-        )
-        .await;
-        let query = PriceQuery::today().energy_type(EnergyType::Gas);
-
-        // 05:59 in Amsterdam: the previous gas day still applies.
-        let client = client_at(&server, &["2026-12-02T04:59:00Z"]);
-        assert_eq!(client.current_price(query).await.unwrap().price, 1.02);
-
-        // 06:30: a new gas day whose price isn't published yet.
-        let client = client_at(&server, &["2026-12-02T05:30:00Z"]);
-        let error = client.current_price(query).await.unwrap_err();
-        assert!(matches!(error, Error::PriceNotFound { .. }), "{error:?}");
-    }
-
-    #[tokio::test]
-    async fn current_price_uses_the_time_the_response_arrived() {
-        let server = MockServer::start().await;
-        serve_day(
-            &server,
-            "2026-11-30T23:00:00.000Z",
-            hourly("2026-11-30T23:00:00Z", 24),
-            1,
-        )
-        .await;
-
-        // Sent at 10:59:59 in Amsterdam, answered at 11:00:01.
-        let client = client_at(&server, &["2026-12-01T09:59:59Z", "2026-12-01T10:00:01Z"]);
-        let price = client.current_price(PriceQuery::today()).await.unwrap();
-
-        assert_eq!(price.reading_date, ts("2026-12-01T10:00:00Z"));
-    }
-
-    #[tokio::test]
-    async fn current_price_fetches_the_new_day_when_midnight_passes_during_the_request() {
-        let server = MockServer::start().await;
-        serve_day(
-            &server,
-            "2026-11-30T23:00:00.000Z",
-            hourly("2026-11-30T23:00:00Z", 24),
-            1,
-        )
-        .await;
-        serve_day(
-            &server,
-            "2026-12-01T23:00:00.000Z",
-            hourly("2026-12-01T23:00:00Z", 24),
-            1,
-        )
-        .await;
-
-        // Sent at 23:59:59 on 1 December, answered at 00:00:01 on 2 December.
-        let client = client_at(&server, &["2026-12-01T22:59:59Z", "2026-12-01T23:00:01Z"]);
-        let price = client.current_price(PriceQuery::today()).await.unwrap();
-
-        assert_eq!(price.reading_date, ts("2026-12-01T23:00:00Z"));
-    }
-
-    #[tokio::test]
-    async fn current_price_fetches_the_new_day_only_once() {
-        let server = MockServer::start().await;
-        serve_day(
-            &server,
-            "2026-11-30T23:00:00.000Z",
-            hourly("2026-11-30T23:00:00Z", 24),
-            1,
-        )
-        .await;
-        serve_day(
-            &server,
-            "2026-12-01T23:00:00.000Z",
-            hourly("2026-12-01T23:00:00Z", 24),
-            1,
-        )
-        .await;
-
-        let client = client_at(
-            &server,
-            &[
-                "2026-12-01T22:59:59Z",
-                "2026-12-01T23:00:01Z",
-                "2026-12-02T23:00:01Z",
-            ],
-        );
-        let error = client.current_price(PriceQuery::today()).await.unwrap_err();
-
-        assert!(
-            matches!(error, Error::PriceNotFound { at } if at == ts("2026-12-02T23:00:01Z")),
-            "{error:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn current_price_does_not_refetch_a_fixed_day() {
-        let server = MockServer::start().await;
-        serve_day(
-            &server,
-            "2026-11-30T23:00:00.000Z",
-            hourly("2026-11-30T23:00:00Z", 24),
-            1,
-        )
-        .await;
-
-        let client = client_at(&server, &["2026-12-01T22:59:59Z", "2026-12-01T23:00:01Z"]);
-        let query = PriceQuery::day(jiff::civil::date(2026, 12, 1));
-        let error = client.current_price(query).await.unwrap_err();
-
-        assert!(matches!(error, Error::PriceNotFound { .. }), "{error:?}");
+    fn options(interval: Interval, price_type: PriceType) -> ResolvedOptions {
+        ResolvedOptions {
+            interval,
+            energy_type: EnergyType::Electricity,
+            price_type,
+        }
     }
 
     #[test]
-    fn defaults_match_the_php_client() {
+    fn defaults_match_the_php_package() {
         let client = EnergyZero::new().unwrap();
 
-        assert_eq!(client.base_url().as_str(), "https://api.energyzero.nl/v1/");
+        assert_eq!(
+            client.base_url().as_str(),
+            "https://public.api.energyzero.nl/public/v1/"
+        );
         assert_eq!(client.default_interval(), Interval::Hour);
         assert_eq!(client.default_energy_type(), EnergyType::Electricity);
-        assert!(client.default_vat());
+        assert_eq!(client.default_price_type(), PriceType::MarketWithVat);
         assert_eq!(client.time_zone().iana_name(), Some("Europe/Amsterdam"));
         assert_eq!(client.timeout(), Some(DEFAULT_TIMEOUT));
     }
@@ -824,7 +815,7 @@ mod tests {
         let client = EnergyZero::builder()
             .default_interval(Interval::Quarter)
             .default_energy_type(EnergyType::Gas)
-            .default_vat(false)
+            .default_price_type(PriceType::AllIn)
             .time_zone(TimeZone::UTC)
             .timeout(Duration::from_secs(5))
             .build()
@@ -832,22 +823,26 @@ mod tests {
 
         assert_eq!(client.default_interval(), Interval::Quarter);
         assert_eq!(client.default_energy_type(), EnergyType::Gas);
-        assert!(!client.default_vat());
+        assert_eq!(client.default_price_type(), PriceType::AllIn);
         assert_eq!(client.time_zone(), &TimeZone::UTC);
         assert_eq!(client.timeout(), Some(Duration::from_secs(5)));
     }
 
     #[test]
-    fn a_trailing_slash_is_added_to_the_base_url() {
-        let client = EnergyZero::builder()
-            .base_url("http://localhost:8080/v1")
+    fn requests_go_to_the_prices_endpoint() {
+        let client = EnergyZero::new().unwrap();
+        assert_eq!(
+            client.endpoint("prices").unwrap().as_str(),
+            "https://public.api.energyzero.nl/public/v1/prices"
+        );
+
+        let proxied = EnergyZero::builder()
+            .base_url("https://proxy.test/energyzero")
             .build()
             .unwrap();
-
-        assert_eq!(client.base_url().as_str(), "http://localhost:8080/v1/");
         assert_eq!(
-            client.base_url().join("energyprices").unwrap().as_str(),
-            "http://localhost:8080/v1/energyprices"
+            proxied.endpoint("prices").unwrap().as_str(),
+            "https://proxy.test/energyzero/prices"
         );
     }
 
@@ -894,12 +889,9 @@ mod tests {
             .unwrap();
 
         for (path, expected) in [
-            ("energyprices", "https://api.example.com/v1/energyprices"),
-            ("/energyprices", "https://api.example.com/v1/energyprices"),
-            (
-                "prices/../energyprices",
-                "https://api.example.com/v1/energyprices",
-            ),
+            ("prices", "https://api.example.com/v1/prices"),
+            ("/prices", "https://api.example.com/v1/prices"),
+            ("other/../prices", "https://api.example.com/v1/prices"),
             ("", "https://api.example.com/v1/"),
         ] {
             assert_eq!(client.endpoint(path).unwrap().as_str(), expected, "{path}");
@@ -909,11 +901,11 @@ mod tests {
             "..",
             "../admin",
             "/../admin",
-            "energyprices/../../admin",
+            "prices/../../admin",
             "%2e%2e/admin",
             "..\\admin",
-            "https://example.com/v1/energyprices",
-            "http://api.example.com/v1/energyprices",
+            "https://example.com/v1/prices",
+            "http://api.example.com/v1/prices",
             "mailto:prices@example.com",
         ] {
             let error = client.endpoint(path).unwrap_err();
@@ -966,6 +958,150 @@ mod tests {
     }
 
     #[test]
+    fn prices_are_read_from_the_requested_list() {
+        let client = EnergyZero::new().unwrap();
+        let entry = |value: &str| {
+            json!([{
+                "start": "2026-12-01T23:00:00Z",
+                "end": "2026-12-01T23:15:00Z",
+                "price": { "value": value },
+            }])
+        };
+        let response = json!({
+            "base": entry("0.16875"),
+            "base_with_vat": entry("0.2041875"),
+            "all_in": entry("0.2596"),
+            "all_in_with_vat": entry("0.314116"),
+        });
+
+        for (price_type, expected) in [
+            (PriceType::Market, 0.16875),
+            (PriceType::MarketWithVat, 0.2041875),
+            (PriceType::AllIn, 0.2596),
+            (PriceType::AllInWithVat, 0.314116),
+        ] {
+            let prices = client
+                .parse_prices(&response, options(Interval::Quarter, price_type))
+                .unwrap();
+
+            assert_eq!(
+                prices,
+                [Price::new(
+                    ts("2026-12-01T23:00:00Z"),
+                    ts("2026-12-01T23:15:00Z"),
+                    expected
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_list_is_unexpected() {
+        let client = EnergyZero::new().unwrap();
+        let response = json!({ "interval": "RESPONSE_INTERVAL_HOUR" });
+
+        let error = client
+            .parse_prices(&response, options(Interval::Hour, PriceType::MarketWithVat))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the EnergyZero API returned no `base_with_vat` prices"
+        );
+    }
+
+    #[test]
+    fn malformed_prices_are_unexpected() {
+        let client = EnergyZero::new().unwrap();
+
+        for entry in [
+            json!("0.21"),
+            json!({ "price": { "value": "0.21" } }),
+            json!({ "start": "soon", "price": { "value": "0.21" } }),
+            json!({ "start": "2026-11-12T23:00:00Z", "price": {} }),
+            json!({ "start": "2026-11-12T23:00:00Z", "price": { "value": "n/a" } }),
+            json!({ "start": "2026-11-12T23:00:00Z", "price": { "value": "NaN" } }),
+            json!({ "start": "2026-11-12T23:00:00Z", "end": "2026-11-12T22:00:00Z", "price": { "value": "0.21" } }),
+        ] {
+            let error = client.parse_price(&entry, Interval::Hour).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("the EnergyZero API returned a price in an unexpected format"),
+                "{entry}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn numbers_and_missing_ends_are_accepted() {
+        let client = EnergyZero::new().unwrap();
+
+        let price = client
+            .parse_price(
+                &json!({ "start": "2026-11-12T23:00:00Z", "price": { "value": 0.21 } }),
+                Interval::Quarter,
+            )
+            .unwrap();
+        assert_eq!(price.price, 0.21);
+        assert_eq!(price.end, ts("2026-11-12T23:15:00Z"));
+
+        let price = client
+            .parse_price(
+                &json!({ "start": "2026-11-12T23:00:00Z", "price": { "value": "0.21" } }),
+                Interval::Hour,
+            )
+            .unwrap();
+        assert_eq!(price.end, ts("2026-11-13T00:00:00Z"));
+    }
+
+    #[test]
+    fn a_gas_day_without_an_end_lasts_until_six_the_next_morning() {
+        let client = EnergyZero::new().unwrap();
+
+        // The gas day of 24 October 2026 starts at 06:00 summer time and ends at 06:00 winter
+        // time, 25 hours later.
+        assert_eq!(
+            client
+                .slot_end(ts("2026-10-24T04:00:00Z"), Interval::Day)
+                .unwrap(),
+            ts("2026-10-25T05:00:00Z")
+        );
+        assert_eq!(
+            client
+                .slot_end(ts("2026-12-01T05:00:00Z"), Interval::Day)
+                .unwrap(),
+            ts("2026-12-02T05:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_404_with_code_5_means_no_prices() {
+        let error = status_error(
+            StatusCode::NOT_FOUND,
+            r#"{"code":5,"message":"prices do not span the whole requested date","details":[]}"#
+                .to_owned(),
+        );
+        assert!(
+            matches!(&error, Error::NotPublished { message: Some(message) }
+                if message == "prices do not span the whole requested date"),
+            "{error:?}"
+        );
+
+        for body in ["", r#"{"code":3,"message":"bad request"}"#] {
+            let error = status_error(StatusCode::NOT_FOUND, body.to_owned());
+            assert!(matches!(error, Error::Status { .. }), "{body}: {error:?}");
+        }
+
+        let error = status_error(
+            StatusCode::BAD_REQUEST,
+            r#"{"code":5,"message":"no prices"}"#.to_owned(),
+        );
+        assert!(matches!(error, Error::Status { .. }), "{error:?}");
+    }
+
+    #[test]
     fn futures_are_send() {
         fn assert_send<T: Send>(_: &T) {}
 
@@ -973,8 +1109,8 @@ mod tests {
         let query = PriceQuery::today();
 
         assert_send(&client.energy_prices(query));
-        assert_send(&client.current_price(query));
-        assert_send(&client.request::<serde_json::Value, _>("energyprices", &[("a", "b")]));
+        assert_send(&client.current_price(PriceOptions::new()));
+        assert_send(&client.request::<serde_json::Value, _>("prices", &[("a", "b")]));
     }
 
     #[test]

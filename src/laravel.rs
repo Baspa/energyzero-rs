@@ -18,13 +18,13 @@
 //! Then inject the client wherever you need prices:
 //!
 //! ```no_run
-//! use energyzero::{EnergyZero, PriceQuery};
+//! use energyzero::{EnergyZero, PriceOptions};
 //! use laravel::container::Inject;
 //!
 //! pub async fn current_price(energyzero: Inject<EnergyZero>) -> laravel::Result<String> {
-//!     let price = energyzero.current_price(PriceQuery::today()).await?;
+//!     let price = energyzero.current_price(PriceOptions::new()).await?;
 //!
-//!     Ok(format!("€{:.2}/kWh", price.price))
+//!     Ok(format!("€{:.4}/kWh", price.price))
 //! }
 //! ```
 //!
@@ -34,11 +34,11 @@
 //!
 //! | Variable | Setting | Default |
 //! | --- | --- | --- |
-//! | `ENERGYZERO_BASE_URL` | The API's base URL | `https://api.energyzero.nl/v1/` |
+//! | `ENERGYZERO_BASE_URL` | The API's base URL | `https://public.api.energyzero.nl/public/v1/` |
 //! | `ENERGYZERO_TIMEOUT` | The request timeout, in whole seconds (more than zero) | `30` |
-//! | `ENERGYZERO_INTERVAL` | The default [`Interval`]: `quarter`, `hour`, `day`, `week`, `month`, `year`, or a code from 3 to 8 | `hour` |
-//! | `ENERGYZERO_ENERGY_TYPE` | The default [`EnergyType`]: `electricity`, `gas`, or the code 1 or 3 | `electricity` |
-//! | `ENERGYZERO_VAT` | Whether prices include VAT by default | `true` |
+//! | `ENERGYZERO_INTERVAL` | The default electricity [`Interval`]: `quarter` or `hour` (or the code 3 or 4); gas is always daily | `hour` |
+//! | `ENERGYZERO_ENERGY_TYPE` | The default [`EnergyType`]: `electricity` or `gas` (or the code 1 or 3) | `electricity` |
+//! | `ENERGYZERO_PRICE_TYPE` | The default [`PriceType`]: `market`, `market_with_vat`, `all_in` or `all_in_with_vat` (or the API keys `base`, `base_with_vat`) | `market_with_vat` |
 //! | `ENERGYZERO_TIMEZONE` | The IANA time zone in which query days and hours are interpreted | `Europe/Amsterdam` |
 //! | `ENERGYZERO_USER_AGENT` | The `User-Agent` header | [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) |
 //!
@@ -71,7 +71,7 @@ use laravel::foundation::ServiceProvider;
 
 use crate::client::{EnergyZero, EnergyZeroBuilder};
 use crate::error::Result;
-use crate::types::{EnergyType, Interval};
+use crate::types::{EnergyType, Interval, PriceType};
 
 /// The client's settings, read from `ENERGYZERO_*` environment variables.
 ///
@@ -80,14 +80,17 @@ use crate::types::{EnergyType, Interval};
 #[derive(Debug, Clone, Section)]
 pub struct EnergyZeroConfig {
     /// The API's base URL.
-    #[env("ENERGYZERO_BASE_URL", default = "https://api.energyzero.nl/v1/")]
+    #[env(
+        "ENERGYZERO_BASE_URL",
+        default = "https://public.api.energyzero.nl/public/v1/"
+    )]
     pub base_url: String,
 
     /// How long a request may take before it fails.
     #[env("ENERGYZERO_TIMEOUT", seconds, default = 30)]
     pub timeout: Duration,
 
-    /// The interval used when a query doesn't set one.
+    /// The electricity interval used when a query doesn't set one. Gas is always daily.
     #[env("ENERGYZERO_INTERVAL", default = Interval::Hour)]
     pub interval: Interval,
 
@@ -95,9 +98,9 @@ pub struct EnergyZeroConfig {
     #[env("ENERGYZERO_ENERGY_TYPE", default = EnergyType::Electricity)]
     pub energy_type: EnergyType,
 
-    /// Whether prices include VAT when a query doesn't say.
-    #[env("ENERGYZERO_VAT", default = true)]
-    pub vat: bool,
+    /// The price type used when a query doesn't set one.
+    #[env("ENERGYZERO_PRICE_TYPE", default = PriceType::MarketWithVat)]
+    pub price_type: PriceType,
 
     /// The IANA time zone in which query days and hours are interpreted.
     #[env("ENERGYZERO_TIMEZONE", default = "Europe/Amsterdam")]
@@ -122,7 +125,7 @@ impl EnergyZeroConfig {
             .time_zone(TimeZone::get(&self.time_zone)?)
             .default_interval(self.interval)
             .default_energy_type(self.energy_type)
-            .default_vat(self.vat);
+            .default_price_type(self.price_type);
 
         if let Some(user_agent) = &self.user_agent {
             builder = builder.user_agent(user_agent.as_str());
@@ -185,7 +188,7 @@ mod tests {
         assert_eq!(config.timeout, DEFAULT_TIMEOUT);
         assert_eq!(config.interval, Interval::Hour);
         assert_eq!(config.energy_type, EnergyType::Electricity);
-        assert!(config.vat);
+        assert_eq!(config.price_type, PriceType::MarketWithVat);
         assert_eq!(config.time_zone, DEFAULT_TIME_ZONE);
         assert_eq!(config.user_agent, None);
     }
@@ -197,7 +200,7 @@ mod tests {
             ("ENERGYZERO_TIMEOUT", "5"),
             ("ENERGYZERO_INTERVAL", "quarter"),
             ("ENERGYZERO_ENERGY_TYPE", "3"),
-            ("ENERGYZERO_VAT", "false"),
+            ("ENERGYZERO_PRICE_TYPE", "all_in_with_vat"),
             ("ENERGYZERO_TIMEZONE", "UTC"),
             ("ENERGYZERO_USER_AGENT", "my-app/1.0"),
         ]);
@@ -209,7 +212,7 @@ mod tests {
         assert_eq!(config.timeout, Duration::from_secs(5));
         assert_eq!(config.interval, Interval::Quarter);
         assert_eq!(config.energy_type, EnergyType::Gas);
-        assert!(!config.vat);
+        assert_eq!(config.price_type, PriceType::AllInWithVat);
         assert_eq!(config.time_zone, "UTC");
         assert_eq!(config.user_agent.as_deref(), Some("my-app/1.0"));
 
@@ -218,19 +221,24 @@ mod tests {
         assert_eq!(client.timeout(), Some(Duration::from_secs(5)));
         assert_eq!(client.default_interval(), Interval::Quarter);
         assert_eq!(client.default_energy_type(), EnergyType::Gas);
-        assert!(!client.default_vat());
+        assert_eq!(client.default_price_type(), PriceType::AllInWithVat);
         assert_eq!(client.time_zone().iana_name(), Some("UTC"));
     }
 
     #[test]
     fn invalid_values_are_recorded() {
-        let env = Env::from_iter([("ENERGYZERO_INTERVAL", "fortnight")]);
+        let env = Env::from_iter([
+            ("ENERGYZERO_INTERVAL", "week"),
+            ("ENERGYZERO_PRICE_TYPE", "true"),
+        ]);
 
         let config = EnergyZeroConfig::from_env(&env);
 
         assert_eq!(config.interval, Interval::Hour);
+        assert_eq!(config.price_type, PriceType::MarketWithVat);
         let error = env.validate().unwrap_err().to_string();
         assert!(error.contains("ENERGYZERO_INTERVAL"), "{error}");
+        assert!(error.contains("ENERGYZERO_PRICE_TYPE"), "{error}");
     }
 
     #[test]
