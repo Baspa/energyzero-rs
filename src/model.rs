@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::types::Interval;
 
 /// One price in a series: the price that applies from [`reading_date`](Self::reading_date)
-/// until the next price starts.
+/// for one quarter-hour, hour or longer period, depending on the series' interval (see
+/// [`EnergyPrices::price_at`]).
 ///
 /// Prices are in euro per kWh for electricity and euro per m³ for gas, including VAT unless the
 /// request excluded it.
