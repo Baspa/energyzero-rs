@@ -21,7 +21,8 @@ First pre-release: a Rust port of the PHP package
   `Europe/Amsterdam` to the UTC range the API expects, with per-query interval, energy type and
   VAT overrides.
 - `Interval` and `EnergyType` enums with the API's numeric codes, parsing from names and codes.
-- Typed `EnergyPrices` and `Price` responses that serialize back to the API's JSON format.
+- Typed `EnergyPrices` and `Price` responses that serialize back to the API's JSON format. An
+  unknown or malformed `intervalType` decodes as `None` instead of failing the response.
 - Helpers on the client and on `EnergyPrices`: current price, prices for given local hours,
   average, lowest, highest, prices above or below a threshold, peak and valley prices.
 - `EnergyPrices::price_at` and `current`: a quarter-hour or hourly price covers only its own

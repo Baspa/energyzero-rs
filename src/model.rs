@@ -107,10 +107,12 @@ pub struct EnergyPrices {
         skip_serializing_if = "Option::is_none"
     )]
     pub till: Option<Timestamp>,
-    /// The interval of the prices (the API's `intervalType`).
+    /// The interval of the prices (the API's `intervalType`), or `None` when the API leaves it
+    /// out or sends a value that isn't a known interval code.
     #[serde(
         rename = "intervalType",
         default,
+        deserialize_with = "lenient_interval",
         skip_serializing_if = "Option::is_none"
     )]
     pub interval: Option<Interval>,
@@ -306,6 +308,24 @@ impl IntoIterator for EnergyPrices {
     }
 }
 
+/// Reads `intervalType` leniently: an unknown code or a value that isn't an integer becomes
+/// `None` instead of failing the whole response, since the prices are still usable.
+///
+/// It goes through [`serde_json::Value`] because `serde_json`'s `arbitrary_precision` feature,
+/// which another crate in the build may enable, hands numbers to a self-describing visitor as a
+/// map rather than as an integer.
+fn lenient_interval<'de, D>(deserializer: D) -> Result<Option<Interval>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+
+    Ok(value
+        .as_u64()
+        .and_then(|code| u8::try_from(code).ok())
+        .and_then(Interval::from_code))
+}
+
 /// Serde helpers for the API's timestamps.
 ///
 /// The API sends RFC 3339 timestamps in UTC (`2024-01-15T23:00:00Z`). Timestamps without an
@@ -423,6 +443,34 @@ mod tests {
         assert_eq!(prices.average, None);
         assert_eq!(prices.from, None);
         assert_eq!(prices.till, None);
+        assert_eq!(prices.interval, None);
+    }
+
+    #[test]
+    fn an_unusable_interval_type_does_not_fail_the_response() {
+        for interval_type in [
+            "42", "300", "-4", "4.5", "\"4\"", "\"hour\"", "true", "null", "{}",
+        ] {
+            let prices: EnergyPrices = serde_json::from_str(&format!(
+                r#"{{
+                    "Prices": [{{"readingDate": "2026-11-29T23:00:00Z", "price": 0.24}}],
+                    "intervalType": {interval_type}
+                }}"#
+            ))
+            .unwrap_or_else(|error| panic!("{interval_type}: {error}"));
+
+            assert_eq!(prices.interval, None, "{interval_type}");
+            assert_eq!(prices.len(), 1, "{interval_type}");
+        }
+    }
+
+    #[test]
+    fn a_known_interval_type_decodes() {
+        let prices: EnergyPrices =
+            serde_json::from_str(r#"{"Prices": [], "intervalType": 3}"#).unwrap();
+        assert_eq!(prices.interval, Some(Interval::Quarter));
+
+        let prices: EnergyPrices = serde_json::from_str(r#"{"Prices": []}"#).unwrap();
         assert_eq!(prices.interval, None);
     }
 
