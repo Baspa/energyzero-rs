@@ -26,6 +26,8 @@ First pre-release: a Rust port of the PHP package
   average, lowest, highest, prices above or below a threshold, peak and valley prices.
 - `EnergyPrices::price_at` and `current`: a quarter-hour or hourly price covers only its own
   slot, so moments in gaps, after the last published slot, or after `tillDate` have no price.
+- `EnergyZero::current_price` looks the price up when the response arrives, and fetches the new
+  day's prices once when midnight passes while the request is underway.
 - `request` for raw `GET` requests to any endpoint.
 - `Error` enum separating transport failures, HTTP statuses, decode errors, empty periods and
   invalid input.

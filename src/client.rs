@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{Error, Result};
 use crate::model::{EnergyPrices, Price};
-use crate::query::{Defaults, PriceQuery};
+use crate::query::{Defaults, PriceQuery, ResolvedQuery};
 use crate::types::{EnergyType, Interval};
 
 /// The API's base URL.
@@ -62,6 +62,8 @@ pub struct EnergyZero {
     timeout: Option<Duration>,
     time_zone: TimeZone,
     defaults: Defaults,
+    /// Reads the current time; tests replace it to control the clock.
+    now: fn() -> Timestamp,
 }
 
 impl EnergyZero {
@@ -204,7 +206,7 @@ impl EnergyZero {
     /// the errors of [`request`](Self::request).
     #[doc(alias = "energyPrices")]
     pub async fn energy_prices(&self, query: PriceQuery) -> Result<EnergyPrices> {
-        self.fetch(query, Timestamp::now()).await
+        self.fetch(self.resolve(query, (self.now)())?).await
     }
 
     /// Fetches gas prices: [`energy_prices`](Self::energy_prices) with the energy type set to
@@ -223,14 +225,26 @@ impl EnergyZero {
     /// Pass [`PriceQuery::today()`], optionally with overrides such as
     /// `PriceQuery::today().energy_type(EnergyType::Gas)`.
     ///
+    /// The price is looked up at the moment the response arrives, not when the request was sent.
+    /// When the local day changes while the request is underway (around midnight), the query no
+    /// longer means the same day, so the client fetches the new day's prices once more.
+    ///
     /// # Errors
     ///
     /// Fails with [`Error::PriceNotFound`] when no returned price covers the current moment, and
     /// like [`energy_prices`](Self::energy_prices) otherwise.
     #[doc(alias = "getCurrentPrice")]
     pub async fn current_price(&self, query: PriceQuery) -> Result<Price> {
-        let now = Timestamp::now();
-        let prices = self.fetch(query, now).await?;
+        let requested = self.resolve(query, (self.now)())?;
+        let mut prices = self.fetch(requested).await?;
+        let mut now = (self.now)();
+
+        // A relative query such as `today` may mean another day by now: fetch that day once.
+        let current = self.resolve(query, now)?;
+        if current != requested {
+            prices = self.fetch(current).await?;
+            now = (self.now)();
+        }
 
         prices.price_at(now).ok_or(Error::PriceNotFound { at: now })
     }
@@ -331,8 +345,11 @@ impl EnergyZero {
         Ok(self.energy_prices(query).await?.valley(count))
     }
 
-    async fn fetch(&self, query: PriceQuery, now: Timestamp) -> Result<EnergyPrices> {
-        let query = query.resolve(now, &self.time_zone, self.defaults)?;
+    fn resolve(&self, query: PriceQuery, now: Timestamp) -> Result<ResolvedQuery> {
+        query.resolve(now, &self.time_zone, self.defaults)
+    }
+
+    async fn fetch(&self, query: ResolvedQuery) -> Result<EnergyPrices> {
         let prices: EnergyPrices = self.request("energyprices", &query.params()).await?;
 
         if prices.is_empty() {
@@ -486,6 +503,7 @@ impl EnergyZeroBuilder {
             timeout,
             time_zone,
             defaults: self.defaults,
+            now: Timestamp::now,
         })
     }
 }
@@ -511,7 +529,172 @@ fn parse_base_url(raw: &str) -> Result<Url> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use jiff::SignedDuration;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
+
+    thread_local! {
+        static CLOCK: RefCell<VecDeque<Timestamp>> = const { RefCell::new(VecDeque::new()) };
+    }
+
+    /// Returns the scripted times in order, then keeps returning the last one.
+    fn scripted_now() -> Timestamp {
+        CLOCK.with_borrow_mut(|times| {
+            if times.len() > 1 {
+                times.pop_front().unwrap()
+            } else {
+                *times.front().expect("a scripted time")
+            }
+        })
+    }
+
+    /// A client for `server` whose clock reads `times`, one per call. Async tests run on the
+    /// test's own thread, so the thread-local clock belongs to that test alone.
+    fn client_at(server: &MockServer, times: &[&str]) -> EnergyZero {
+        CLOCK.set(times.iter().map(|time| ts(time)).collect());
+
+        let mut client = EnergyZero::builder()
+            .base_url(server.uri())
+            .build()
+            .unwrap();
+        client.now = scripted_now;
+        client
+    }
+
+    fn ts(time: &str) -> Timestamp {
+        time.parse().unwrap()
+    }
+
+    /// An hourly API response with one price per hour from `first`, priced 0.01 apart.
+    fn hourly(first: &str, hours: i64) -> Value {
+        let first = ts(first);
+        let prices: Vec<Value> = (0..hours)
+            .map(|hour| {
+                let reading_date = first + SignedDuration::from_hours(hour);
+                json!({ "readingDate": reading_date.to_string(), "price": 0.2 + 0.01 * hour as f64 })
+            })
+            .collect();
+        let till = first + SignedDuration::from_hours(hours) - SignedDuration::from_millis(1);
+
+        json!({
+            "Prices": prices,
+            "intervalType": 4,
+            "fromDate": first.to_string(),
+            "tillDate": till.to_string(),
+        })
+    }
+
+    /// Serves `body` for the day starting at `from`, and expects `requests` such requests.
+    async fn serve_day(server: &MockServer, from: &str, body: Value, requests: u64) {
+        Mock::given(method("GET"))
+            .and(path("/energyprices"))
+            .and(query_param("fromDate", from))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(requests)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn current_price_uses_the_time_the_response_arrived() {
+        let server = MockServer::start().await;
+        serve_day(
+            &server,
+            "2026-11-30T23:00:00.000Z",
+            hourly("2026-11-30T23:00:00Z", 24),
+            1,
+        )
+        .await;
+
+        // Sent at 10:59:59 in Amsterdam, answered at 11:00:01.
+        let client = client_at(&server, &["2026-12-01T09:59:59Z", "2026-12-01T10:00:01Z"]);
+        let price = client.current_price(PriceQuery::today()).await.unwrap();
+
+        assert_eq!(price.reading_date, ts("2026-12-01T10:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn current_price_fetches_the_new_day_when_midnight_passes_during_the_request() {
+        let server = MockServer::start().await;
+        serve_day(
+            &server,
+            "2026-11-30T23:00:00.000Z",
+            hourly("2026-11-30T23:00:00Z", 24),
+            1,
+        )
+        .await;
+        serve_day(
+            &server,
+            "2026-12-01T23:00:00.000Z",
+            hourly("2026-12-01T23:00:00Z", 24),
+            1,
+        )
+        .await;
+
+        // Sent at 23:59:59 on 1 December, answered at 00:00:01 on 2 December.
+        let client = client_at(&server, &["2026-12-01T22:59:59Z", "2026-12-01T23:00:01Z"]);
+        let price = client.current_price(PriceQuery::today()).await.unwrap();
+
+        assert_eq!(price.reading_date, ts("2026-12-01T23:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn current_price_fetches_the_new_day_only_once() {
+        let server = MockServer::start().await;
+        serve_day(
+            &server,
+            "2026-11-30T23:00:00.000Z",
+            hourly("2026-11-30T23:00:00Z", 24),
+            1,
+        )
+        .await;
+        serve_day(
+            &server,
+            "2026-12-01T23:00:00.000Z",
+            hourly("2026-12-01T23:00:00Z", 24),
+            1,
+        )
+        .await;
+
+        let client = client_at(
+            &server,
+            &[
+                "2026-12-01T22:59:59Z",
+                "2026-12-01T23:00:01Z",
+                "2026-12-02T23:00:01Z",
+            ],
+        );
+        let error = client.current_price(PriceQuery::today()).await.unwrap_err();
+
+        assert!(
+            matches!(error, Error::PriceNotFound { at } if at == ts("2026-12-02T23:00:01Z")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn current_price_does_not_refetch_a_fixed_day() {
+        let server = MockServer::start().await;
+        serve_day(
+            &server,
+            "2026-11-30T23:00:00.000Z",
+            hourly("2026-11-30T23:00:00Z", 24),
+            1,
+        )
+        .await;
+
+        let client = client_at(&server, &["2026-12-01T22:59:59Z", "2026-12-01T23:00:01Z"]);
+        let query = PriceQuery::day(jiff::civil::date(2026, 12, 1));
+        let error = client.current_price(query).await.unwrap_err();
+
+        assert!(matches!(error, Error::PriceNotFound { .. }), "{error:?}");
+    }
 
     #[test]
     fn defaults_match_the_php_client() {
