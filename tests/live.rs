@@ -4,7 +4,7 @@
 use energyzero::jiff::Timestamp;
 use energyzero::jiff::ToSpan;
 use energyzero::jiff::tz::TimeZone;
-use energyzero::{EnergyType, EnergyZero, Interval, PriceOptions, PriceQuery, PriceType};
+use energyzero::{EnergyType, EnergyZero, Interval, Price, PriceOptions, PriceQuery, PriceType};
 
 /// A day whose prices are published for good: a week ago, in Amsterdam.
 fn last_week() -> energyzero::jiff::civil::Date {
@@ -42,22 +42,31 @@ async fn fetches_quarter_hour_and_hourly_electricity_prices() {
     assert!(hours.lowest().unwrap().price > 0.0);
 }
 
+/// Fetches the current price, and checks that its slot covers a moment during the call: the
+/// client reads the time after the response, so a slot may end or start while it runs.
+async fn current_price(client: &EnergyZero, options: PriceOptions) -> Price {
+    let before = Timestamp::now();
+    let price = client
+        .current_price(options)
+        .await
+        .expect("a price applies now");
+    let after = Timestamp::now();
+
+    assert!(
+        price.start <= after && before < price.end,
+        "{price:?} doesn't cover any moment from {before} to {after}"
+    );
+
+    price
+}
+
 #[tokio::test]
 #[ignore = "calls the live EnergyZero API"]
 async fn fetches_the_current_prices() {
     let client = EnergyZero::new().unwrap();
-    let now = Timestamp::now();
 
-    let electricity = client
-        .current_price(PriceOptions::new())
-        .await
-        .expect("an electricity price applies now");
-    let gas = client
-        .current_price(PriceOptions::new().energy_type(EnergyType::Gas))
-        .await
-        .expect("a gas price applies now");
+    current_price(&client, PriceOptions::new()).await;
+    let gas = current_price(&client, PriceOptions::new().energy_type(EnergyType::Gas)).await;
 
-    assert!(electricity.contains(now), "{electricity:?}");
-    assert!(gas.contains(now), "{gas:?}");
     assert!(gas.price > 0.0);
 }
