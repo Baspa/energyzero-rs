@@ -150,6 +150,24 @@ impl EnergyZero {
         self.defaults.price_type
     }
 
+    /// The current time according to the client's [`Clock`], for example to find the current
+    /// slot in prices fetched earlier with [`EnergyPrices::price_at`].
+    ///
+    /// ```
+    /// use energyzero::EnergyZero;
+    /// use energyzero::jiff::Timestamp;
+    ///
+    /// let now: Timestamp = "2026-11-13T09:35:00Z".parse()?;
+    /// let client = EnergyZero::builder().clock(now).build()?;
+    ///
+    /// assert_eq!(client.now(), now);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
     /// Sends a `GET` request to an endpoint relative to the base URL and decodes its JSON.
     ///
     /// This is the escape hatch for calls of your own. `query` is anything

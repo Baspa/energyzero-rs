@@ -169,12 +169,12 @@ let prices = client.energy_prices(PriceQuery::today()).await?;
 let cheapest_three = prices.valley(3);
 let lowest = prices.lowest();
 let average = prices.average();
-let current = prices.current();
+let current = prices.price_at(client.now()); // `now` reads the client's clock
 let at_noon = prices.price_at("2026-11-13T11:00:00Z".parse::<Timestamp>()?);
 let mornings = prices.at_hours(&[7, 8, 9], client.time_zone());
 ```
 
-`price_at` and `current` return `None` for a moment no slot covers, such as tomorrow 10:00
+`price_at` returns `None` for a moment no slot covers, such as tomorrow 10:00
 before tomorrow's prices are published. `EnergyPrices` and `Price` implement `Serialize` and
 `Deserialize`, so you can cache a result and read it again later.
 
@@ -207,8 +207,8 @@ On systems without a time zone database (such as minimal containers without
 
 ### Controlling the clock
 
-`current_price` and the `today` and `tomorrow` queries read the time from a `Clock`. The default
-is the `SystemClock`. In tests, pass a fixed `Timestamp` or a closure:
+`current_price`, the `today` and `tomorrow` queries, and `client.now()` read the time from a
+`Clock`. The default is the `SystemClock`. In tests, pass a fixed `Timestamp` or a closure:
 
 ```rust
 use energyzero::EnergyZero;

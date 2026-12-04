@@ -242,16 +242,12 @@ impl EnergyPrices {
 
     /// The price whose slot covers `instant` (from its start up to, but not including, its
     /// end), or `None` when no slot does, such as a moment whose prices aren't published yet.
+    ///
+    /// For the current price, pass [`EnergyZero::now`](crate::EnergyZero::now), which reads the
+    /// client's [`Clock`](crate::Clock): `prices.price_at(client.now())`.
     #[must_use]
     pub fn price_at(&self, instant: Timestamp) -> Option<Price> {
         self.iter().find(|price| price.contains(instant)).copied()
-    }
-
-    /// The price whose slot covers the current moment of the system clock, as
-    /// [`price_at`](Self::price_at) finds it.
-    #[must_use]
-    pub fn current(&self) -> Option<Price> {
-        self.price_at(Timestamp::now())
     }
 }
 

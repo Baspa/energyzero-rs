@@ -4,7 +4,8 @@ use jiff::Timestamp;
 
 /// A source of the current time, like the PSR-20 clock the PHP package accepts.
 ///
-/// The client reads it to decide which day "today" is and which price applies right now.
+/// The client reads it to decide which day "today" is and which price applies right now, and
+/// [`EnergyZero::now`](crate::EnergyZero::now) returns its time.
 /// [`SystemClock`] is the default. A [`Timestamp`] is a clock that always reads that instant,
 /// and so is any closure that returns a `Timestamp`, which makes the time easy to control in
 /// tests:

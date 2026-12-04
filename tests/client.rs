@@ -1610,6 +1610,34 @@ mod fixes {
     }
 
     #[tokio::test]
+    async fn the_current_slot_of_fetched_prices_follows_the_clients_clock() {
+        let server = fake_api(vec![(
+            "02-12-2026",
+            recorded("electricity-quarter-02-12-2026"),
+        )])
+        .await;
+        let client = builder(&server)
+            .clock(ts("2026-12-02T10:40:00Z"))
+            .build()
+            .unwrap();
+
+        let prices = client
+            .energy_prices(dec_2().interval(Interval::Quarter))
+            .await
+            .unwrap();
+
+        assert_eq!(client.now(), ts("2026-12-02T10:40:00Z"));
+        assert_eq!(
+            prices.price_at(client.now()),
+            Some(price(
+                "2026-12-02T10:30:00Z",
+                "2026-12-02T10:45:00Z",
+                0.2571492
+            ))
+        );
+    }
+
+    #[tokio::test]
     async fn a_slot_ends_where_the_next_one_starts() {
         let server = fake_api(vec![(
             "02-12-2026",

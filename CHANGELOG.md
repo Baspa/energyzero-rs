@@ -42,7 +42,8 @@ public API (`https://public.api.energyzero.nl/public/v1/prices`).
   before 06:00. It looks the price up when the response arrives, and fetches the new day's
   prices when midnight passes while a request is underway.
 - `Clock` trait with `SystemClock`, implemented for a fixed `Timestamp` and for closures, to
-  control the current time.
+  control the current time, and `EnergyZero::now` to read it, for example to find the current
+  slot with `EnergyPrices::price_at`.
 - `request` for raw `GET` requests to any path below the base URL; paths that could lead
   outside it, including through `..` segments or percent-encoded `/` and `\`, are rejected. An unsuccessful status is reported even when its body can't be read.
 - `Error` enum whose variants are grouped like the PHP package's `ApiException`,
