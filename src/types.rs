@@ -297,17 +297,44 @@ macro_rules! impl_coded_enum {
             }
         }
 
-        /// Deserializes from the numeric value.
+        /// Deserializes from the numeric value, or in human-readable formats such as JSON also
+        /// from anything [`FromStr`] parses: a name or a code as a string.
         impl<'de> Deserialize<'de> for $type {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let code = u8::deserialize(deserializer)?;
+                struct Visitor;
 
-                Self::from_code(code).ok_or_else(|| {
-                    de::Error::invalid_value(
-                        Unexpected::Unsigned(code.into()),
-                        &concat!("a known ", stringify!($type), " code"),
-                    )
-                })
+                impl de::Visitor<'_> for Visitor {
+                    type Value = $type;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str(concat!("a known ", stringify!($type), " name or code"))
+                    }
+
+                    fn visit_u64<E: de::Error>(self, code: u64) -> Result<$type, E> {
+                        u8::try_from(code)
+                            .ok()
+                            .and_then($type::from_code)
+                            .ok_or_else(|| E::invalid_value(Unexpected::Unsigned(code), &self))
+                    }
+
+                    fn visit_i64<E: de::Error>(self, code: i64) -> Result<$type, E> {
+                        u8::try_from(code)
+                            .ok()
+                            .and_then($type::from_code)
+                            .ok_or_else(|| E::invalid_value(Unexpected::Signed(code), &self))
+                    }
+
+                    fn visit_str<E: de::Error>(self, text: &str) -> Result<$type, E> {
+                        text.parse()
+                            .map_err(|_| E::invalid_value(Unexpected::Str(text), &self))
+                    }
+                }
+
+                if deserializer.is_human_readable() {
+                    deserializer.deserialize_any(Visitor)
+                } else {
+                    deserializer.deserialize_u8(Visitor)
+                }
             }
         }
     };
@@ -346,17 +373,14 @@ impl Serialize for PriceType {
     }
 }
 
-/// Deserializes from the API key.
+/// Deserializes from anything [`FromStr`] parses: the API key or the name.
 impl<'de> Deserialize<'de> for PriceType {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let key = String::deserialize(deserializer)?;
+        let text = String::deserialize(deserializer)?;
 
-        Self::ALL
-            .into_iter()
-            .find(|variant| variant.key() == key)
-            .ok_or_else(|| {
-                de::Error::invalid_value(Unexpected::Str(&key), &"a known PriceType key")
-            })
+        text.parse().map_err(|_| {
+            de::Error::invalid_value(Unexpected::Str(&text), &"a known PriceType key or name")
+        })
     }
 }
 
@@ -485,6 +509,57 @@ mod tests {
             PriceType::Market
         );
         assert!(serde_json::from_str::<Interval>("6").is_err());
-        assert!(serde_json::from_str::<PriceType>("\"market\"").is_err());
+    }
+
+    #[test]
+    fn deserializes_from_what_display_and_from_str_use() {
+        for interval in Interval::ALL {
+            for json in [
+                interval.code().to_string(),
+                format!("\"{interval}\""),
+                format!("\"{}\"", interval.code()),
+            ] {
+                assert_eq!(
+                    serde_json::from_str::<Interval>(&json).unwrap(),
+                    interval,
+                    "{json}"
+                );
+            }
+            assert_eq!(
+                serde_json::from_value::<Interval>(serde_json::json!(interval.code())).unwrap(),
+                interval
+            );
+        }
+        for energy_type in EnergyType::ALL {
+            for json in [energy_type.code().to_string(), format!("\"{energy_type}\"")] {
+                assert_eq!(
+                    serde_json::from_str::<EnergyType>(&json).unwrap(),
+                    energy_type,
+                    "{json}"
+                );
+            }
+        }
+        for price_type in PriceType::ALL {
+            for json in [
+                format!("\"{}\"", price_type.key()),
+                format!("\"{price_type}\""),
+            ] {
+                assert_eq!(
+                    serde_json::from_str::<PriceType>(&json).unwrap(),
+                    price_type,
+                    "{json}"
+                );
+            }
+        }
+
+        assert_eq!(
+            serde_json::from_str::<Interval>("\" Quarter \"").unwrap(),
+            Interval::Quarter
+        );
+        for json in ["6", "-1", "300", "4.0", "\"week\"", "\"\"", "null", "true"] {
+            assert!(serde_json::from_str::<Interval>(json).is_err(), "{json}");
+        }
+        assert!(serde_json::from_str::<EnergyType>("2").is_err());
+        assert!(serde_json::from_str::<PriceType>("\"retail\"").is_err());
     }
 }

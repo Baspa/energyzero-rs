@@ -31,8 +31,9 @@ public API (`https://public.api.energyzero.nl/public/v1/prices`).
   for the options alone.
 - `PriceType` enum for market and all-in prices, with or without VAT (market prices with VAT by
   default); `Interval` (quarter-hour and hourly electricity, daily gas) and `EnergyType` enums
-  with the PHP package's integer values. Combinations the API doesn't offer fail with
-  `Error::UnsupportedInterval` before a request is sent.
+  with the PHP package's integer values. They serialize as those values (`PriceType` as its
+  API key) and deserialize from anything their `FromStr` parses, names included. Combinations
+  the API doesn't offer fail with `Error::UnsupportedInterval` before a request is sent.
 - Typed `EnergyPrices` and `Price` results: each price has a start and an end, and covers
   [start, end). They implement `Serialize` and `Deserialize`.
 - Helpers on the client and on `EnergyPrices`: current price, prices for given local hours,
