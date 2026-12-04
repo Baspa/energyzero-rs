@@ -41,8 +41,8 @@ public API (`https://public.api.energyzero.nl/public/v1/prices`).
   prices when midnight passes while a request is underway.
 - `Clock` trait with `SystemClock`, implemented for a fixed `Timestamp` and for closures, to
   control the current time.
-- `request` for raw `GET` requests to any path below the base URL; paths that lead outside it
-  are rejected. An unsuccessful status is reported even when its body can't be read.
+- `request` for raw `GET` requests to any path below the base URL; paths that could lead
+  outside it, including through `..` segments or percent-encoded `/` and `\`, are rejected. An unsuccessful status is reported even when its body can't be read.
 - `Error` enum whose variants are grouped like the PHP package's `ApiException`,
   `NoPricesException` and `InvalidArgumentException` (`is_api`, `is_no_prices`,
   `is_invalid_input`), carrying the API's error message and status.

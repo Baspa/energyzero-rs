@@ -180,8 +180,8 @@ impl EnergyZero {
     /// [`Error::NotPublished`] when the API answers that it has no prices for the date, with
     /// [`Error::Status`] for any other unsuccessful status (with an empty body when the body
     /// can't be read), with [`Error::Decode`] when the body isn't the expected JSON, and with
-    /// [`Error::InvalidUrl`] when `path` can't be joined to the base URL or leads outside it,
-    /// such as an absolute URL or a path with `..` segments.
+    /// [`Error::InvalidUrl`] when `path` can't be joined to the base URL or could lead outside
+    /// it: an absolute URL, or a path with `..` segments or percent-encoded `/` or `\`.
     pub async fn request<T, Q>(&self, path: &str, query: &Q) -> Result<T>
     where
         T: DeserializeOwned,
@@ -433,12 +433,22 @@ impl EnergyZero {
         Ok(self.energy_prices(query).await?.valley(count))
     }
 
-    /// Joins `path` onto the base URL, refusing any path that leads outside it.
+    /// Joins `path` onto the base URL, refusing any path that leads or could lead outside it.
     fn endpoint(&self, path: &str) -> Result<Url> {
         let invalid = |reason: String| Error::InvalidUrl {
             url: path.to_owned(),
             reason,
         };
+
+        // A server that decodes `%2f`, `%5c` or `%2e` before resolving the path would follow
+        // segments that `join` keeps as they are.
+        if may_escape(path) {
+            return Err(invalid(format!(
+                "the path could lead outside the base URL {}: it has a `..` segment or an \
+                 encoded `/` or `\\`",
+                self.base_url
+            )));
+        }
 
         let url = self
             .base_url
@@ -546,6 +556,50 @@ impl EnergyZero {
 
         Ok(end)
     }
+}
+
+/// Whether a path has a segment that is `..` or contains `/` or `\` once percent-decoded,
+/// repeatedly, so that a server decoding it could resolve it outside the base URL.
+fn may_escape(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+
+    path.split(['/', '\\']).any(|segment| {
+        let mut decoded = segment.as_bytes().to_vec();
+        loop {
+            let next = percent_decode(&decoded);
+            if next == decoded {
+                break;
+            }
+            decoded = next;
+        }
+
+        decoded == b".." || decoded.contains(&b'/') || decoded.contains(&b'\\')
+    })
+}
+
+/// Decodes the `%XX` escapes in `bytes`, keeping invalid ones as they are.
+fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).copied().and_then(hex),
+                bytes.get(index + 2).copied().and_then(hex),
+            )
+        {
+            // Two hexadecimal digits make at most 255.
+            decoded.push(u8::try_from(high * 16 + low).unwrap_or(u8::MAX));
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+
+    decoded
 }
 
 /// The error for an unsuccessful response, with the API's explanation when it sent one.
@@ -900,7 +954,14 @@ mod tests {
         for (path, expected) in [
             ("prices", "https://api.example.com/v1/prices"),
             ("/prices", "https://api.example.com/v1/prices"),
-            ("other/../prices", "https://api.example.com/v1/prices"),
+            (
+                "prices%20today",
+                "https://api.example.com/v1/prices%20today",
+            ),
+            (
+                "a..b/.../prices",
+                "https://api.example.com/v1/a..b/.../prices",
+            ),
             ("", "https://api.example.com/v1/"),
         ] {
             assert_eq!(client.endpoint(path).unwrap().as_str(), expected, "{path}");
@@ -911,8 +972,21 @@ mod tests {
             "../admin",
             "/../admin",
             "prices/../../admin",
+            "other/../prices",
             "%2e%2e/admin",
+            ".%2E/admin",
             "..\\admin",
+            // Separators and dots that a server may decode before resolving the path.
+            "..%2fadmin",
+            "..%2Fadmin",
+            "%2e%2e%2fadmin",
+            "prices%2f..%2f..%2fadmin",
+            "prices/..%2f..%2fadmin",
+            "..%5cadmin",
+            "%5c..%5cadmin",
+            "%2e%2e%5Cadmin",
+            "%252e%252e/admin",
+            "..%252fadmin",
             "https://example.com/v1/prices",
             "http://api.example.com/v1/prices",
             "mailto:prices@example.com",
