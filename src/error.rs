@@ -125,6 +125,17 @@ pub enum Error {
         reason: String,
     },
 
+    /// The `User-Agent` isn't a valid header value: it contains a character other than visible
+    /// ASCII, a space or a tab, such as a line break or an accented letter.
+    #[error(
+        "invalid User-Agent {user_agent:?}: a header value can only contain visible ASCII \
+         characters, spaces and tabs"
+    )]
+    InvalidUserAgent {
+        /// The `User-Agent` as given.
+        user_agent: String,
+    },
+
     /// The client's timeout is zero, which would fail every request.
     #[error("the timeout must be longer than zero")]
     ZeroTimeout,
@@ -170,8 +181,8 @@ impl Error {
 
     /// Whether the input was invalid, so no request was sent: the PHP package's
     /// `InvalidArgumentException` ([`UnsupportedInterval`](Self::UnsupportedInterval),
-    /// [`InvalidDateRange`](Self::InvalidDateRange), [`InvalidUrl`](Self::InvalidUrl) and
-    /// [`ZeroTimeout`](Self::ZeroTimeout)).
+    /// [`InvalidDateRange`](Self::InvalidDateRange), [`InvalidUrl`](Self::InvalidUrl),
+    /// [`InvalidUserAgent`](Self::InvalidUserAgent) and [`ZeroTimeout`](Self::ZeroTimeout)).
     #[must_use]
     pub const fn is_invalid_input(&self) -> bool {
         matches!(
@@ -179,6 +190,7 @@ impl Error {
             Self::UnsupportedInterval { .. }
                 | Self::InvalidDateRange { .. }
                 | Self::InvalidUrl { .. }
+                | Self::InvalidUserAgent { .. }
                 | Self::ZeroTimeout
         )
     }
@@ -271,6 +283,9 @@ mod tests {
             Error::InvalidUrl {
                 url: "x".to_owned(),
                 reason: "y".to_owned(),
+            },
+            Error::InvalidUserAgent {
+                user_agent: "z".to_owned(),
             },
             Error::ZeroTimeout,
         ];

@@ -228,7 +228,7 @@ groups of the PHP package's exceptions:
 | --- | --- | --- |
 | `error.is_api()` | `ApiException` | `Http` (transport failures and timeouts), `Status` (an unsuccessful status, with the API's `message`), `Decode` (a body that isn't JSON), `UnexpectedResponse` (JSON that isn't in the API's format) |
 | `error.is_no_prices()` | `NoPricesException` | `NoPrices` (no day in the query has prices), `PriceNotFound` (no price covers the current moment), `NotPublished` (from `request` only: the API's 404 with error code 5) |
-| `error.is_invalid_input()` | `InvalidArgumentException` | `UnsupportedInterval`, `InvalidDateRange` (an end date before the start date), `InvalidUrl`, `ZeroTimeout` |
+| `error.is_invalid_input()` | `InvalidArgumentException` | `UnsupportedInterval`, `InvalidDateRange` (an end date before the start date), `InvalidUrl`, `InvalidUserAgent`, `ZeroTimeout` |
 
 `error.status()` returns the HTTP status, like the exceptions' `getCode()`. `Error::Time` covers
 a time zone that the time zone database doesn't contain.
@@ -287,7 +287,8 @@ pub async fn current_price(energyzero: Inject<EnergyZero>) -> laravel::Result<St
 | `ENERGYZERO_USER_AGENT` | `energyzero-rs/<version> (+https://github.com/Baspa/energyzero-rs)` |
 
 An invalid value stops the application from starting, as does a value the client rejects: an
-invalid base URL, a zero timeout, a daily default interval, or an unknown time zone. Change settings in code with `config.section_mut::<EnergyZeroConfig>()` in
+invalid base URL, a zero timeout, a daily default interval, an invalid `User-Agent`, or an
+unknown time zone. Change settings in code with `config.section_mut::<EnergyZeroConfig>()` in
 `with_config`, or replace the client with `app.instance(..)` in `with_services`. Without the
 feature, the crate doesn't depend on `laravel-rust` at all.
 

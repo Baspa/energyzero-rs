@@ -9,7 +9,7 @@ use std::time::Duration;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ToSpan};
-use reqwest::header::ACCEPT;
+use reqwest::header::{ACCEPT, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -707,6 +707,8 @@ impl EnergyZeroBuilder {
     /// Sends this `User-Agent` instead of [`DEFAULT_USER_AGENT`].
     ///
     /// It's ignored with a custom [`http_client`](Self::http_client): set it on that client.
+    /// [`build`](Self::build) rejects a value that isn't a valid header value, such as one with
+    /// a line break.
     pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = Some(user_agent.into());
         self
@@ -771,6 +773,7 @@ impl EnergyZeroBuilder {
     /// Fails with [`Error::InvalidUrl`] when the base URL isn't an absolute `http` or `https`
     /// URL or has a query or fragment, with [`Error::ZeroTimeout`] when the timeout is zero,
     /// with [`Error::UnsupportedInterval`] when the default interval is [`Interval::Day`], with
+    /// [`Error::InvalidUserAgent`] when the `User-Agent` isn't a valid header value, with
     /// [`Error::Time`] when the time zone database lacks `Europe/Amsterdam`, and with
     /// [`Error::Http`] when the HTTP client can't be initialised.
     pub fn build(self) -> Result<EnergyZero> {
@@ -791,12 +794,16 @@ impl EnergyZeroBuilder {
             None => TimeZone::get(DEFAULT_TIME_ZONE)?,
         };
 
+        let user_agent = match self.user_agent {
+            Some(user_agent) => HeaderValue::from_str(&user_agent)
+                .map_err(|_| Error::InvalidUserAgent { user_agent })?,
+            None => HeaderValue::from_static(DEFAULT_USER_AGENT),
+        };
+
         let (http, timeout) = match self.http {
             Some(http) => (http, self.timeout),
             None => {
-                let http = reqwest::Client::builder()
-                    .user_agent(self.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT))
-                    .build()?;
+                let http = reqwest::Client::builder().user_agent(user_agent).build()?;
 
                 (http, Some(self.timeout.unwrap_or(DEFAULT_TIMEOUT)))
             }
@@ -1126,6 +1133,34 @@ mod tests {
             EnergyZero::builder()
                 .default_energy_type(EnergyType::Gas)
                 .default_interval(interval)
+                .build()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_invalid_user_agent_is_invalid_input() {
+        for user_agent in [
+            "my-app/1.0\r\nX-Injected: yes",
+            "tab\tis fine\u{7f}",
+            "nul\0",
+            "café/1.0",
+        ] {
+            let error = EnergyZero::builder()
+                .user_agent(user_agent)
+                .build()
+                .unwrap_err();
+
+            assert!(
+                matches!(&error, Error::InvalidUserAgent { user_agent: given } if given == user_agent),
+                "{user_agent:?}: {error:?}"
+            );
+            assert!(error.is_invalid_input() && !error.is_api(), "{error:?}");
+        }
+
+        for user_agent in ["my-app/1.0 (+https://example.com)", "with\ttab"] {
+            EnergyZero::builder()
+                .user_agent(user_agent)
                 .build()
                 .unwrap();
         }

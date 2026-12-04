@@ -44,8 +44,9 @@
 //!
 //! An invalid value, such as `ENERGYZERO_INTERVAL=fortnight`, stops the application from
 //! starting, and so does a value the client rejects when it's built: an invalid base URL, a
-//! zero timeout, a daily default interval, or an unknown time zone. Applications can change
-//! the section in code with `with_config`, or replace the client in `with_services`:
+//! zero timeout, a daily default interval, an invalid `User-Agent`, or an unknown time zone.
+//! Applications can change the section in code with `with_config`, or replace the client in
+//! `with_services`:
 //!
 //! ```no_run
 //! use energyzero::Interval;
