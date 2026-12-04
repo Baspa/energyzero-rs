@@ -1,5 +1,6 @@
 //! The async HTTP client and its builder.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -82,7 +83,7 @@ pub struct EnergyZero {
 impl fmt::Debug for EnergyZero {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnergyZero")
-            .field("base_url", &self.base_url.as_str())
+            .field("base_url", &redact_url(self.base_url.as_str()))
             .field("timeout", &self.timeout)
             .field("time_zone", &self.time_zone)
             .field("defaults", &self.defaults)
@@ -436,17 +437,17 @@ impl EnergyZero {
     /// Joins `path` onto the base URL, refusing any path that leads or could lead outside it.
     fn endpoint(&self, path: &str) -> Result<Url> {
         let invalid = |reason: String| Error::InvalidUrl {
-            url: path.to_owned(),
+            url: redact_url(path).into_owned(),
             reason,
         };
+        let base_url = redact_url(self.base_url.as_str());
 
         // A server that decodes `%2f`, `%5c` or `%2e` before resolving the path would follow
         // segments that `join` keeps as they are.
         if may_escape(path) {
             return Err(invalid(format!(
-                "the path could lead outside the base URL {}: it has a `..` segment or an \
-                 encoded `/` or `\\`",
-                self.base_url
+                "the path could lead outside the base URL {base_url}: it has a `..` segment or \
+                 an encoded `/` or `\\`"
             )));
         }
 
@@ -459,8 +460,7 @@ impl EnergyZero {
         // query or fragment, so every URL below it starts with it.
         if !url.as_str().starts_with(self.base_url.as_str()) {
             return Err(invalid(format!(
-                "the path leads outside the base URL {}",
-                self.base_url
+                "the path leads outside the base URL {base_url}"
             )));
         }
 
@@ -653,7 +653,7 @@ pub struct EnergyZeroBuilder {
 impl fmt::Debug for EnergyZeroBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnergyZeroBuilder")
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url(&self.base_url))
             .field("timeout", &self.timeout)
             .field("user_agent", &self.user_agent)
             .field("time_zone", &self.time_zone)
@@ -814,9 +814,43 @@ impl EnergyZeroBuilder {
     }
 }
 
+/// `url` with its user name and password replaced by `***`, for error messages and debug output.
+///
+/// Text that doesn't parse as a URL with an authority, such as `user:password@host`, is
+/// redacted up to the last `@` of what could be its authority.
+fn redact_url(url: &str) -> Cow<'_, str> {
+    if let Ok(mut parsed) = Url::parse(url)
+        && parsed.has_authority()
+    {
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return Cow::Borrowed(url);
+        }
+
+        // A URL with credentials has an authority, so neither can fail.
+        if !parsed.username().is_empty() {
+            let _ = parsed.set_username("***");
+        }
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
+        }
+
+        return Cow::Owned(parsed.into());
+    }
+
+    let start = url.find("//").map_or(0, |index| index + 2);
+    let end = url.find(['?', '#']).unwrap_or(url.len());
+    match url
+        .get(start..end)
+        .and_then(|authority| authority.rfind('@'))
+    {
+        Some(at) => Cow::Owned(format!("{}***{}", &url[..start], &url[start + at..])),
+        None => Cow::Borrowed(url),
+    }
+}
+
 fn parse_base_url(raw: &str) -> Result<Url> {
     let invalid = |reason: String| Error::InvalidUrl {
-        url: raw.to_owned(),
+        url: redact_url(raw).into_owned(),
         reason,
     };
 
@@ -910,11 +944,75 @@ mod tests {
     }
 
     #[test]
+    fn credentials_in_urls_are_redacted() {
+        let client = EnergyZero::builder()
+            .base_url("https://alice:s3cret@proxy.test/energyzero/")
+            .build()
+            .unwrap();
+        let builder = EnergyZero::builder().base_url("https://alice:s3cret@proxy.test/energyzero/");
+
+        for debug in [format!("{client:?}"), format!("{builder:?}")] {
+            assert!(
+                !debug.contains("alice") && !debug.contains("s3cret"),
+                "{debug}"
+            );
+            assert!(
+                debug.contains("https://***:***@proxy.test/energyzero/"),
+                "{debug}"
+            );
+        }
+
+        for raw in [
+            "https://alice:s3cret@proxy.test/energyzero/?token=1",
+            "https:alice:s3cret@proxy.test/#prices",
+            "https://alice:s3cret@proxy test/",
+            "alice:s3cret@proxy.test",
+            "ftp://alice@proxy.test/",
+        ] {
+            let error = EnergyZero::builder().base_url(raw).build().unwrap_err();
+
+            let Error::InvalidUrl { url, .. } = &error else {
+                panic!("{raw}: {error:?}");
+            };
+            for text in [url.clone(), error.to_string(), format!("{error:?}")] {
+                assert!(
+                    !text.contains("alice") && !text.contains("s3cret"),
+                    "{raw}: {text}"
+                );
+            }
+        }
+
+        let error = client
+            .endpoint("https://alice:s3cret@elsewhere.test/")
+            .unwrap_err();
+        let message = format!("{error} {error:?}");
+        assert!(
+            !message.contains("alice") && !message.contains("s3cret"),
+            "{message}"
+        );
+        assert!(
+            message.contains("https://***:***@proxy.test/energyzero/"),
+            "{message}"
+        );
+
+        assert_eq!(redact_url("https://user@host/"), "https://***@host/");
+        assert_eq!(redact_url("https://:pass@host/"), "https://:***@host/");
+        assert_eq!(
+            redact_url("https://host/a@b?c@d"),
+            "https://host/a@b?c@d",
+            "an `@` outside the authority is kept"
+        );
+        // Without `//`, a scheme and a user name look the same.
+        assert_eq!(redact_url("mailto:alice@example.com"), "***@example.com");
+        assert_eq!(redact_url("not a url"), "not a url");
+    }
+
+    #[test]
     fn invalid_base_urls_are_rejected() {
         for url in [
             "not a url",
             "/v1/",
-            "mailto:prices@example.com",
+            "data:text/plain,prices",
             "ftp://example.com/",
         ] {
             let error = EnergyZero::builder().base_url(url).build().unwrap_err();
@@ -989,7 +1087,7 @@ mod tests {
             "..%252fadmin",
             "https://example.com/v1/prices",
             "http://api.example.com/v1/prices",
-            "mailto:prices@example.com",
+            "data:text/plain,prices",
         ] {
             let error = client.endpoint(path).unwrap_err();
 

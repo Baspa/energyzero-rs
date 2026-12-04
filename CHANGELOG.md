@@ -20,7 +20,8 @@ public API (`https://public.api.energyzero.nl/public/v1/prices`).
   clock, and the default interval, energy type and price type. `build` rejects a zero timeout,
   a base URL with a query or fragment, which joining a path would drop, and a daily default
   interval, which would fail every electricity query, so a Laravel Rust application with such a
-  setting fails at boot.
+  setting fails at boot. The client's and the builder's `Debug` output and `Error::InvalidUrl` replace
+  any user name and password in a URL with `***`.
 - `energy_prices` and `gas_prices`, which request every Dutch day a query touches, newest first,
   skip days an earlier response already covered, treat unpublished days as days without
   prices, and keep the slots that start inside the query's days, like the PHP package.
