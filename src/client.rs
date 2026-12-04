@@ -686,6 +686,8 @@ impl EnergyZeroBuilder {
 
     /// Fetches electricity prices at this interval when a query doesn't set one (the default is
     /// [`Interval::Hour`]). Gas is always daily, so this doesn't apply to it.
+    ///
+    /// Electricity has no daily prices, so [`build`](Self::build) rejects [`Interval::Day`].
     #[doc(alias = "setDefaultInterval")]
     pub const fn default_interval(mut self, interval: Interval) -> Self {
         self.defaults.interval = interval;
@@ -714,12 +716,19 @@ impl EnergyZeroBuilder {
     ///
     /// Fails with [`Error::InvalidUrl`] when the base URL isn't an absolute `http` or `https`
     /// URL or has a query or fragment, with [`Error::ZeroTimeout`] when the timeout is zero,
-    /// with [`Error::Time`] when the time zone database lacks `Europe/Amsterdam`, and with
+    /// with [`Error::UnsupportedInterval`] when the default interval is [`Interval::Day`], with
+    /// [`Error::Time`] when the time zone database lacks `Europe/Amsterdam`, and with
     /// [`Error::Http`] when the HTTP client can't be initialised.
     pub fn build(self) -> Result<EnergyZero> {
         if self.timeout == Some(Duration::ZERO) {
             return Err(Error::ZeroTimeout);
         }
+
+        // The default interval applies to electricity queries that don't set one, so a daily
+        // default would fail them all. Gas without an interval is always daily.
+        PriceOptions::new()
+            .energy_type(EnergyType::Electricity)
+            .resolve(self.defaults)?;
 
         let base_url = parse_base_url(&self.base_url)?;
         let api_time_zone = TimeZone::get(API_TIME_ZONE)?;
@@ -915,6 +924,38 @@ mod tests {
                     if url == path && reason.contains("outside the base URL")),
                 "{path}: {error:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_daily_default_interval_is_rejected() {
+        for energy_type in EnergyType::ALL {
+            let error = EnergyZero::builder()
+                .default_energy_type(energy_type)
+                .default_interval(Interval::Day)
+                .build()
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    error,
+                    Error::UnsupportedInterval {
+                        interval: Interval::Day,
+                        energy_type: EnergyType::Electricity
+                    }
+                ),
+                "{energy_type}: {error:?}"
+            );
+            assert!(error.is_invalid_input());
+        }
+
+        // Gas ignores the default interval, as in the PHP package.
+        for interval in [Interval::Quarter, Interval::Hour] {
+            EnergyZero::builder()
+                .default_energy_type(EnergyType::Gas)
+                .default_interval(interval)
+                .build()
+                .unwrap();
         }
     }
 

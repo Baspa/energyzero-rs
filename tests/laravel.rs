@@ -183,6 +183,24 @@ async fn an_invalid_base_url_stops_the_application_from_booting() {
 }
 
 #[laravel::test]
+async fn a_daily_default_interval_stops_the_application_from_booting() {
+    for value in ["day", "5"] {
+        let error = configure()
+            .with_env("ENERGYZERO_INTERVAL", value)
+            .create()
+            .boot()
+            .await
+            .expect_err("booting should fail");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("electricity prices aren't available per day"),
+            "{value}: {message}"
+        );
+    }
+}
+
+#[laravel::test]
 async fn a_zero_timeout_stops_the_application_from_booting() {
     let error = configure()
         .with_env("ENERGYZERO_TIMEOUT", "0")

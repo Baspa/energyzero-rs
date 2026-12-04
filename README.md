@@ -118,7 +118,7 @@ use std::time::Duration;
 use energyzero::{EnergyType, EnergyZero, Interval, PriceType};
 
 let client = EnergyZero::builder()
-    .default_interval(Interval::Quarter) // electricity only; gas is always daily
+    .default_interval(Interval::Quarter) // electricity: quarter or hour; gas is always daily
     .default_energy_type(EnergyType::Electricity)
     .default_price_type(PriceType::AllInWithVat)
     .timeout(Duration::from_secs(10)) // the default is 30 seconds
@@ -286,8 +286,8 @@ pub async fn current_price(energyzero: Inject<EnergyZero>) -> laravel::Result<St
 | `ENERGYZERO_TIMEZONE` | `Europe/Amsterdam` |
 | `ENERGYZERO_USER_AGENT` | `energyzero-rs/<version> (+https://github.com/Baspa/energyzero-rs)` |
 
-An invalid value stops the application from starting, as does a base URL, timeout or time zone
-the client rejects. Change settings in code with `config.section_mut::<EnergyZeroConfig>()` in
+An invalid value stops the application from starting, as does a value the client rejects: an
+invalid base URL, a zero timeout, a daily default interval, or an unknown time zone. Change settings in code with `config.section_mut::<EnergyZeroConfig>()` in
 `with_config`, or replace the client with `app.instance(..)` in `with_services`. Without the
 feature, the crate doesn't depend on `laravel-rust` at all.
 
@@ -334,6 +334,9 @@ days, the same slots kept, and the same validation. These are the differences:
   with a query or fragment is rejected, and request paths can't leave it.
 - **`request`** decodes into any `T`, so it doesn't reject JSON that isn't an object (PHP
   does); the price methods still do.
+- **A daily default interval** is rejected when the client is built, so a Laravel Rust
+  application with `ENERGYZERO_INTERVAL=day` fails at boot; PHP accepts it and throws at each
+  electricity call that relies on it.
 - **Errors** are one `Error` enum, grouped like the PHP exceptions (see [Errors](#errors)), with
   Rust-style messages.
 

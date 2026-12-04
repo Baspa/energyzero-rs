@@ -1125,12 +1125,13 @@ mod error_handling {
     #[tokio::test]
     async fn rejects_a_daily_interval_for_electricity_before_sending_a_request() {
         let server = fake_api(vec![]).await;
-        let daily = builder(&server)
-            .default_interval(Interval::Day)
-            .build()
-            .unwrap();
 
+        // PHP fails at the call; the builder already rejects a daily default interval.
         for error in [
+            builder(&server)
+                .default_interval(Interval::Day)
+                .build()
+                .unwrap_err(),
             client(&server)
                 .energy_prices(nov_13().interval(Interval::Day))
                 .await
@@ -1139,8 +1140,6 @@ mod error_handling {
                 .energy_prices(nov_13().interval(Interval::try_from(5).unwrap()))
                 .await
                 .unwrap_err(),
-            daily.energy_prices(nov_13()).await.unwrap_err(),
-            daily.current_price(PriceOptions::new()).await.unwrap_err(),
         ] {
             assert!(
                 matches!(

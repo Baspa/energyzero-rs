@@ -36,14 +36,15 @@
 //! | --- | --- | --- |
 //! | `ENERGYZERO_BASE_URL` | The API's base URL | `https://public.api.energyzero.nl/public/v1/` |
 //! | `ENERGYZERO_TIMEOUT` | The request timeout, in whole seconds (more than zero) | `30` |
-//! | `ENERGYZERO_INTERVAL` | The default electricity [`Interval`]: `quarter` or `hour` (or the code 3 or 4); gas is always daily | `hour` |
+//! | `ENERGYZERO_INTERVAL` | The default electricity [`Interval`]: `quarter` or `hour` (or the code 3 or 4); gas is always daily, and `day` stops the application from booting | `hour` |
 //! | `ENERGYZERO_ENERGY_TYPE` | The default [`EnergyType`]: `electricity` or `gas` (or the code 1 or 3) | `electricity` |
 //! | `ENERGYZERO_PRICE_TYPE` | The default [`PriceType`]: `market`, `market_with_vat`, `all_in` or `all_in_with_vat` (or the API keys `base`, `base_with_vat`) | `market_with_vat` |
 //! | `ENERGYZERO_TIMEZONE` | The IANA time zone in which query days and hours are interpreted | `Europe/Amsterdam` |
 //! | `ENERGYZERO_USER_AGENT` | The `User-Agent` header | [`DEFAULT_USER_AGENT`](crate::DEFAULT_USER_AGENT) |
 //!
 //! An invalid value, such as `ENERGYZERO_INTERVAL=fortnight`, stops the application from
-//! starting, and so does a base URL or time zone the client rejects. Applications can change
+//! starting, and so does a value the client rejects when it's built: an invalid base URL, a
+//! zero timeout, a daily default interval, or an unknown time zone. Applications can change
 //! the section in code with `with_config`, or replace the client in `with_services`:
 //!
 //! ```no_run
