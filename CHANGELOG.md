@@ -46,7 +46,8 @@ public API (`https://public.api.energyzero.nl/public/v1/prices`).
   control the current time, and `EnergyZero::now` to read it, for example to find the current
   slot with `EnergyPrices::price_at`.
 - `request` for raw `GET` requests to any path below the base URL; paths that could lead
-  outside it, including through `..` segments or percent-encoded `/` and `\`, are rejected. An unsuccessful status is reported even when its body can't be read.
+  outside it, including through `..` segments, percent-encoded `/` and `\`, or control
+  characters, are rejected. An unsuccessful status is reported even when its body can't be read.
 - `Error` enum whose variants are grouped like the PHP package's `ApiException`,
   `NoPricesException` and `InvalidArgumentException` (`is_api`, `is_no_prices`,
   `is_invalid_input`), carrying the API's error message and status.

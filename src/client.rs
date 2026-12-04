@@ -200,7 +200,8 @@ impl EnergyZero {
     /// [`Error::Status`] for any other unsuccessful status (with an empty body when the body
     /// can't be read), with [`Error::Decode`] when the body isn't the expected JSON, and with
     /// [`Error::InvalidUrl`] when `path` can't be joined to the base URL or could lead outside
-    /// it: an absolute URL, or a path with `..` segments or percent-encoded `/` or `\`.
+    /// it: an absolute URL, or a path with `..` segments, percent-encoded `/` or `\`, or control
+    /// characters such as tabs and line breaks.
     pub async fn request<T, Q>(&self, path: &str, query: &Q) -> Result<T>
     where
         T: DeserializeOwned,
@@ -460,6 +461,15 @@ impl EnergyZero {
         };
         let base_url = redact_url(self.base_url.as_str());
 
+        // URL parsers drop tabs and line breaks, so `.\t.` would become `..` after the checks
+        // below; refuse every control character rather than guess what a parser makes of it.
+        if path.chars().any(|character| character.is_ascii_control()) {
+            return Err(invalid(format!(
+                "the path could lead outside the base URL {base_url}: it contains a control \
+                 character"
+            )));
+        }
+
         // A server that decodes `%2f`, `%5c` or `%2e` before resolving the path would follow
         // segments that `join` keeps as they are.
         if may_escape(path) {
@@ -474,9 +484,9 @@ impl EnergyZero {
             .join(path.trim_start_matches('/'))
             .map_err(|error| invalid(error.to_string()))?;
 
-        // `join` follows absolute URLs and `..` segments. The base URL ends in `/` and has no
-        // query or fragment, so every URL below it starts with it.
-        if !url.as_str().starts_with(self.base_url.as_str()) {
+        // Check what `join` made of the path, not just the input: it follows absolute URLs and
+        // dot segments, and drops characters such as leading spaces.
+        if !is_below(&self.base_url, &url) || may_escape(url.path()) {
             return Err(invalid(format!(
                 "the path leads outside the base URL {base_url}"
             )));
@@ -574,6 +584,30 @@ impl EnergyZero {
 
         Ok(end)
     }
+}
+
+/// Whether `url` is `base` or below it: the same scheme, credentials, host and port, and a path
+/// whose segments start with all of the base path's segments.
+fn is_below(base: &Url, url: &Url) -> bool {
+    let same_origin = url.scheme() == base.scheme()
+        && url.username() == base.username()
+        && url.password() == base.password()
+        && url.host() == base.host()
+        && url.port_or_known_default() == base.port_or_known_default();
+
+    // The base path ends in `/`, so its last segment is empty.
+    let (Some(base_segments), Some(mut segments)) = (base.path_segments(), url.path_segments())
+    else {
+        return false;
+    };
+    let mut base_segments = base_segments.collect::<Vec<_>>();
+    base_segments.pop();
+
+    same_origin
+        && base_segments
+            .iter()
+            .all(|base_segment| segments.next() == Some(base_segment))
+        && segments.next().is_some()
 }
 
 /// Whether a path has a segment that is `..` or contains `/` or `\` once percent-decoded,
@@ -1113,6 +1147,26 @@ mod tests {
             "https://example.com/v1/prices",
             "http://api.example.com/v1/prices",
             "data:text/plain,prices",
+            // Tabs and line breaks, which URL parsers drop, inside dot segments and around
+            // encoded separators.
+            ".\t./admin",
+            ".\n./admin",
+            ".\r./admin",
+            "\t../admin",
+            "..\n/admin",
+            "%2e\t%2e/admin",
+            ".\r%2e/admin",
+            "..%2\tf/admin",
+            "..%\n2f/admin",
+            "prices/%2\rF..%5\tc/admin",
+            "\n%2f/admin",
+            // Other control characters.
+            "prices\0",
+            "prices\u{7f}",
+            "\u{1b}../admin",
+            // A leading space, which `join` drops before following `..`.
+            " ../admin",
+            " /../admin",
         ] {
             let error = client.endpoint(path).unwrap_err();
 
@@ -1121,6 +1175,36 @@ mod tests {
                     if url == path && reason.contains("outside the base URL")),
                 "{path}: {error:?}"
             );
+        }
+    }
+
+    #[test]
+    fn is_below_compares_whole_path_segments_and_the_origin() {
+        let base = Url::parse("https://user:pass@api.example.com/public/v1/").unwrap();
+        let url = |text: &str| Url::parse(text).unwrap();
+
+        for below in [
+            "https://user:pass@api.example.com/public/v1/",
+            "https://user:pass@api.example.com/public/v1/prices",
+            "https://user:pass@api.example.com:443/public/v1/a/b?c#d",
+        ] {
+            assert!(is_below(&base, &url(below)), "{below}");
+        }
+
+        for outside in [
+            "https://user:pass@api.example.com/public/v1x/prices",
+            "https://user:pass@api.example.com/public/v1",
+            "https://user:pass@api.example.com/public/",
+            "https://user:pass@api.example.com/publicv1/prices",
+            "https://user:pass@api.example.com:8443/public/v1/prices",
+            "http://user:pass@api.example.com/public/v1/prices",
+            "https://user:pass@api.example.com.evil/public/v1/prices",
+            "https://other:pass@api.example.com/public/v1/prices",
+            "https://user:other@api.example.com/public/v1/prices",
+            "https://api.example.com/public/v1/prices",
+            "data:text/plain,public/v1/prices",
+        ] {
+            assert!(!is_below(&base, &url(outside)), "{outside}");
         }
     }
 

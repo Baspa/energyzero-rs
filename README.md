@@ -239,7 +239,8 @@ a time zone that the time zone database doesn't contain.
 decodes the JSON into any `T: Deserialize`, such as `serde_json::Value`. It fails with
 `Error::NotPublished` when the API answers that it has no prices for the date, and with
 `Error::Status` for any other unsuccessful status. A path that could lead outside the base URL
-(an absolute URL, or a path with `..` segments or percent-encoded `/` or `\`) fails with
+(an absolute URL, or a path with `..` segments, percent-encoded `/` or `\`, or control
+characters) fails with
 `Error::InvalidUrl` before anything is sent.
 
 ## Laravel Rust integration
