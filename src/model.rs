@@ -91,12 +91,25 @@ impl Price {
 /// ```
 ///
 /// It serializes as `{"prices": [{"start": ..., "end": ..., "price": ...}]}`, so you can cache a
-/// response and read it back later.
+/// response and read it back later. Deserializing sorts the prices, like [`new`](Self::new).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(from = "UnsortedPrices")]
 #[non_exhaustive]
 pub struct EnergyPrices {
     /// The prices in chronological order (the PHP package's `Prices`).
     pub prices: Vec<Price>,
+}
+
+/// The serialized form of [`EnergyPrices`], before its prices are sorted.
+#[derive(Deserialize)]
+struct UnsortedPrices {
+    prices: Vec<Price>,
+}
+
+impl From<UnsortedPrices> for EnergyPrices {
+    fn from(unsorted: UnsortedPrices) -> Self {
+        Self::new(unsorted.prices)
+    }
 }
 
 impl EnergyPrices {
@@ -459,6 +472,24 @@ mod tests {
             r#"{"prices":[{"start":"2026-12-01T23:00:00Z","end":"2026-12-02T00:00:00Z","price":0.2118}]}"#
         );
         assert_eq!(serde_json::from_str::<EnergyPrices>(&json).unwrap(), prices);
+    }
+
+    #[test]
+    fn deserializing_sorts_the_prices() {
+        let json = r#"{"prices":[
+            {"start":"2026-12-02T00:00:00Z","end":"2026-12-02T01:00:00Z","price":0.2},
+            {"start":"2026-12-01T23:00:00Z","end":"2026-12-02T00:00:00Z","price":0.1}
+        ]}"#;
+
+        let prices: EnergyPrices = serde_json::from_str(json).unwrap();
+
+        assert_eq!(prices, hourly("2026-12-01T23:00:00Z", &[0.1, 0.2]));
+        assert_eq!(
+            prices
+                .price_at("2026-12-01T23:30:00Z".parse().unwrap())
+                .map(|price| price.price),
+            Some(0.1)
+        );
     }
 
     #[test]
