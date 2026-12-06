@@ -897,7 +897,7 @@ fn redact_url(url: &str) -> Cow<'_, str> {
 }
 
 /// Redacts what could be credentials in text that may not be a valid URL: everything from the
-/// `//` after the scheme up to the last `@` before the next `/`, whatever `?` or `#` it holds.
+/// `//` after the scheme up to the last `@` in the text, whatever `/`, `?` or `#` it holds.
 ///
 /// Text with an `@` whose authority can't be told apart, because there is no `//` right after a
 /// scheme, becomes `<invalid URL>`. Text without an `@` can't hold credentials and is kept.
@@ -923,13 +923,12 @@ fn redact_text(url: &str) -> Cow<'_, str> {
         return Cow::Borrowed(INVALID);
     }
 
+    // Fail closed: a password may itself contain `/`, `?` or `#`, so the authority can't be
+    // bounded reliably here. Redact up to the last `@` in the rest of the text, even if that
+    // also hides part of a path.
     let start = slashes + 2;
-    let end = url[start..]
-        .find('/')
-        .map_or(url.len(), |index| start + index);
-    match url[start..end].rfind('@') {
+    match url[start..].rfind('@') {
         Some(at) => Cow::Owned(format!("{}***{}", &url[..start], &url[start + at..])),
-        // The `@` comes after the authority, in the path.
         None => Cow::Borrowed(url),
     }
 }
@@ -1083,11 +1082,10 @@ mod tests {
 
         assert_eq!(redact_url("https://user@host/"), "https://***@host/");
         assert_eq!(redact_url("https://:pass@host/"), "https://:***@host/");
-        assert_eq!(
-            redact_url("https://host/a@b?c@d"),
-            "https://host/a@b?c@d",
-            "an `@` outside the authority is kept"
-        );
+        // Fail closed: `https://user:12/ss@host` parses as host `user`, port 12 and path
+        // `/ss@host`, so an `@` after what parses as the authority may still end a password.
+        assert_eq!(redact_url("https://host/a@b?c@d"), "https://***@d");
+        assert_eq!(redact_url("https://user:12/ss@host"), "https://***@host");
         assert_eq!(redact_url("not a url"), "not a url");
     }
 
@@ -1099,6 +1097,10 @@ mod tests {
             ("https://user:pa#ss@host", "https://***@host"),
             ("https://user:12?ss@host/", "https://***@host/"),
             ("https://user:pa?s#s@host?x#y", "https://***@host?x#y"),
+            // `/` inside the password: redaction can't stop at the first `/`.
+            ("https://user:pa/ss@host", "https://***@host"),
+            ("https://user:pa/ss@host/prices", "https://***@host/prices"),
+            ("https://user:p/a?s#s@ho st/", "https://***@ho st/"),
             // Several `@`: everything up to the last one before the path.
             ("https://user:p@ss@host/a@b", "https://***:***@host/a@b"),
             // An invalid host, so these don't parse at all.

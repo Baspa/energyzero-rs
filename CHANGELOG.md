@@ -22,8 +22,8 @@ public API (`https://public.api.energyzero.nl/public/v1/prices`).
   interval, which would fail every electricity query, so a Laravel Rust application with such a
   setting fails at boot. A `User-Agent` that isn't a valid header value fails with
   `Error::InvalidUserAgent`. The client's and the builder's `Debug` output and `Error::InvalidUrl` replace
-  any user name and password in a URL with `***`, and show malformed text that could hold
-  credentials as `<invalid URL>`.
+  any user name and password in a URL with `***`. When the credentials can't be told apart, they
+  fail closed: everything up to the last `@` is hidden, or the text shows as `<invalid URL>`.
 - `energy_prices` and `gas_prices`, which request every Dutch day a query touches, newest first,
   skip days an earlier response already covered, treat unpublished days as days without
   prices, and keep the slots that start inside the query's days, like the PHP package.
