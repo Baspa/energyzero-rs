@@ -119,7 +119,8 @@ pub enum Error {
     /// query or fragment, or a request path that leads outside the base URL.
     #[error("invalid URL `{url}`: {reason}")]
     InvalidUrl {
-        /// The URL or path as given, with any user name and password replaced by `***`.
+        /// The URL or path as given, with any user name and password replaced by `***`, or
+        /// `<invalid URL>` for text with an `@` whose credentials can't be told apart.
         url: String,
         /// Why it's invalid. A base URL in it has its credentials redacted too.
         reason: String,

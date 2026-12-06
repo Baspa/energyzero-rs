@@ -875,16 +875,13 @@ impl EnergyZeroBuilder {
 
 /// `url` with its user name and password replaced by `***`, for error messages and debug output.
 ///
-/// Text that doesn't parse as a URL with an authority, such as `user:password@host`, is
-/// redacted up to the last `@` of what could be its authority.
+/// Text without credentials that a URL parser finds is redacted by [`redact_text`], since
+/// malformed input such as `https://user:pa?ss@host` doesn't parse the way it was meant.
 fn redact_url(url: &str) -> Cow<'_, str> {
     if let Ok(mut parsed) = Url::parse(url)
         && parsed.has_authority()
+        && (!parsed.username().is_empty() || parsed.password().is_some())
     {
-        if parsed.username().is_empty() && parsed.password().is_none() {
-            return Cow::Borrowed(url);
-        }
-
         // A URL with credentials has an authority, so neither can fail.
         if !parsed.username().is_empty() {
             let _ = parsed.set_username("***");
@@ -896,13 +893,43 @@ fn redact_url(url: &str) -> Cow<'_, str> {
         return Cow::Owned(parsed.into());
     }
 
-    let start = url.find("//").map_or(0, |index| index + 2);
-    let end = url.find(['?', '#']).unwrap_or(url.len());
-    match url
-        .get(start..end)
-        .and_then(|authority| authority.rfind('@'))
-    {
+    redact_text(url)
+}
+
+/// Redacts what could be credentials in text that may not be a valid URL: everything from the
+/// `//` after the scheme up to the last `@` before the next `/`, whatever `?` or `#` it holds.
+///
+/// Text with an `@` whose authority can't be told apart, because there is no `//` right after a
+/// scheme, becomes `<invalid URL>`. Text without an `@` can't hold credentials and is kept.
+fn redact_text(url: &str) -> Cow<'_, str> {
+    const INVALID: &str = "<invalid URL>";
+
+    if !url.contains('@') {
+        return Cow::Borrowed(url);
+    }
+
+    let Some(slashes) = url.find("//") else {
+        return Cow::Borrowed(INVALID);
+    };
+    let scheme = &url[..slashes];
+    let is_scheme = scheme.is_empty()
+        || scheme.strip_suffix(':').is_some_and(|name| {
+            name.starts_with(|character: char| character.is_ascii_alphabetic())
+                && name
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || "+-.".contains(character))
+        });
+    if !is_scheme {
+        return Cow::Borrowed(INVALID);
+    }
+
+    let start = slashes + 2;
+    let end = url[start..]
+        .find('/')
+        .map_or(url.len(), |index| start + index);
+    match url[start..end].rfind('@') {
         Some(at) => Cow::Owned(format!("{}***{}", &url[..start], &url[start + at..])),
+        // The `@` comes after the authority, in the path.
         None => Cow::Borrowed(url),
     }
 }
@@ -1061,9 +1088,54 @@ mod tests {
             "https://host/a@b?c@d",
             "an `@` outside the authority is kept"
         );
-        // Without `//`, a scheme and a user name look the same.
-        assert_eq!(redact_url("mailto:alice@example.com"), "***@example.com");
         assert_eq!(redact_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn redaction_of_malformed_urls_ignores_queries_and_fragments_and_fails_closed() {
+        for (raw, redacted) in [
+            // `?` and `#` inside the password: these don't parse as intended.
+            ("https://user:pa?ss@host/prices", "https://***@host/prices"),
+            ("https://user:pa#ss@host", "https://***@host"),
+            ("https://user:12?ss@host/", "https://***@host/"),
+            ("https://user:pa?s#s@host?x#y", "https://***@host?x#y"),
+            // Several `@`: everything up to the last one before the path.
+            ("https://user:p@ss@host/a@b", "https://***:***@host/a@b"),
+            // An invalid host, so these don't parse at all.
+            ("https://us@er:p@ss@ho st/", "https://***@ho st/"),
+            ("https://us@er:p?a#ss@ho st", "https://***@ho st"),
+            ("//user:pa?ss@host/", "//***@host/"),
+            // No `//` right after a scheme: fail closed.
+            ("user:pass@host", "<invalid URL>"),
+            ("user:pa?ss@host//prices", "<invalid URL>"),
+            ("mailto:alice@example.com", "<invalid URL>"),
+            ("https:user:pa?ss@host", "<invalid URL>"),
+            ("1https://user:pass@host/", "<invalid URL>"),
+            ("https:\\\\user:pa?ss@ho st", "<invalid URL>"),
+        ] {
+            assert_eq!(redact_url(raw), redacted, "{raw}");
+        }
+
+        // Backslashes count as slashes in `https` URLs, so this one parses.
+        assert_eq!(
+            redact_url("https:\\\\user:pa ss@host"),
+            "https://***:***@host/"
+        );
+
+        for raw in [
+            "https://user:pa?ss@host/",
+            "https://user:pa#ss@host/",
+            "user:pa?ss@host",
+        ] {
+            let error = EnergyZero::builder().base_url(raw).build().unwrap_err();
+
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(
+                    !text.contains("user") && !text.contains("ss@"),
+                    "{raw}: {text}"
+                );
+            }
+        }
     }
 
     #[test]
